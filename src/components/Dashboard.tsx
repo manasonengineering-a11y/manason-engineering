@@ -6,35 +6,47 @@
 import React, { useState } from 'react';
 import { useApp } from './AppContext';
 import { useLanguage } from './LanguageContext';
-import { triggerFileDownload } from '../lib/pdfDownloader';
+import { triggerFileDownload, triggerQuotationDownload } from '../lib/pdfDownloader';
 import { UserType, JobStatus, Job, QuoteRequest, User, Brochure, Product } from '../types';
+import LiveJobMap from './LiveJobMap';
+import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { 
   ShieldCheck, ShieldAlert, Check, X, CreditCard, Landmark, 
   MapPin, RefreshCw, Star, Image, MessageSquare, ChevronDown, 
-  HardHat, Award, DollarSign, ListOrdered, Calendar, UserCheck, 
+  HardHat, Award, DollarSign, ListOrdered, Calendar, UserCheck, Users,
   AlertTriangle, Trash2, Edit, Plus, FileText, Layout, BarChart2, Bell,
   UserMinus, Upload, Download, Megaphone, Percent, Heart, Play,
   Smartphone, CheckCircle2, Wallet, Send, Sparkles, MessageSquareCode,
-  Briefcase
+  Briefcase, Lock, GraduationCap
 } from 'lucide-react';
 
 export default function Dashboard() {
   const { 
     currentUser, users, products, jobs, quotes, consultancies, brochures, homepage, projects, clientRequests,
+    stagePostings, stageApplications, addStagePostingByAdmin, deleteStagePostingByAdmin, updateStageApplicationStatus,
     updateJobStatus, addProgressUpdate, submitReview, 
-    replyQuoteByAdmin, approveQuoteByClient, resolveDisputeByAdmin,
+    replyQuoteByAdmin, deleteQuoteByAdmin, approveQuoteByClient, resolveDisputeByAdmin,
     updateUserProfile, deleteUserByAdmin, verifyUserByAdmin,
     addProductByAdmin, updateProductByAdmin, deleteProductByAdmin,
     addBrochureByAdmin, updateBrochureByAdmin, deleteBrochureByAdmin,
     incrementBrochureDownload, updateHomepageByAdmin, replyConsultancyByAdmin,
-    addProjectByAdmin, updateProjectByAdmin, deleteProjectByAdmin, updateClientRequest
+    addProjectByAdmin, updateProjectByAdmin, deleteProjectByAdmin, deleteJobByAdmin, updateClientRequest, deleteClientRequest, uploadFile,
+    submitPaymentReceipt,
+    changeAdminPassword, logout
   } = useApp();
   const { t } = useLanguage();
 
   // Tabs
-  const [adminTab, setAdminTab] = useState<'stats' | 'users' | 'products' | 'brochures' | 'escrow' | 'quotes' | 'advisory' | 'homepage' | 'projects' | 'clientRequests'>('stats');
+  const [adminTab, setAdminTab] = useState<'stats' | 'users' | 'products' | 'brochures' | 'escrow' | 'quotes' | 'stage' | 'advisory' | 'homepage' | 'projects' | 'clientRequests' | 'security'>('stats');
   const [workerTab, setWorkerTab] = useState<'contracts' | 'profile'>('contracts');
   const [clientTab, setClientTab] = useState<'hired' | 'quotes' | 'consultancy' | 'brochures' | 'favorites'>('hired');
+
+  // Security tab state (change password)
+  const [currentPasswordInput, setCurrentPasswordInput] = useState('');
+  const [newPasswordInput, setNewPasswordInput] = useState('');
+  const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
+  const [passwordMessage, setPasswordMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [expandedMapJobId, setExpandedMapJobId] = useState<string | null>(null);
 
   // Modal State for Projects Add/Edit
   const [projectModal, setProjectModal] = useState<{
@@ -67,6 +79,7 @@ export default function Dashboard() {
     description: string;
     image: string;
     supplier: string;
+    isUploadingImage?: boolean;
   }>({
     show: false,
     mode: 'add',
@@ -84,11 +97,15 @@ export default function Dashboard() {
     name: string;
     category: string;
     size: string;
+    fileUrl?: string;
+    isUploading?: boolean;
   }>({
     show: false,
     name: '',
     category: 'Structural Guides',
-    size: '2.4 MB'
+    size: '1.5 MB',
+    fileUrl: '',
+    isUploading: false
   });
 
   // Admin Reply modal for Consultancy
@@ -99,6 +116,10 @@ export default function Dashboard() {
   // Local inputs
   const [repliedPrices, setRepliedPrices] = useState<Record<string, string>>({});
   const [progressComment, setProgressComment] = useState<Record<string, string>>({});
+  const [progressPhotoUrl, setProgressPhotoUrl] = useState<Record<string, string>>({});
+  const [isUploadingProgressPhoto, setIsUploadingProgressPhoto] = useState<Record<string, boolean>>({});
+  const [progressVideoUrl, setProgressVideoUrl] = useState<Record<string, string>>({});
+  const [isUploadingProgressVideo, setIsUploadingProgressVideo] = useState<Record<string, boolean>>({});
   const [reviewRating, setReviewRating] = useState<Record<string, number>>({});
   const [reviewComment, setReviewComment] = useState<Record<string, string>>({});
 
@@ -124,6 +145,7 @@ export default function Dashboard() {
   const [workerAvailability, setWorkerAvailability] = useState(currentUser?.availability || 'Available');
   const [workerSkillsInput, setWorkerSkillsInput] = useState(currentUser?.skills?.join(', ') || '');
   const [workerCertsInput, setWorkerCertsInput] = useState(currentUser?.certificates?.join(', ') || '');
+  const [isUploadingPortfolioPhoto, setIsUploadingPortfolioPhoto] = useState(false);
   const [workerAvatar, setWorkerAvatar] = useState(currentUser?.avatarUrl || '');
 
   // Admin homepage text edits
@@ -154,14 +176,23 @@ export default function Dashboard() {
   const clientConsultancies = consultancies.filter(c => c.clientId === currentUser.id);
 
   const workerJobs = jobs.filter(j => j.workerId === currentUser.id);
+  const workerCompletedJobsCount = workerJobs.filter(j => j.status === JobStatus.APPROVED).length;
+  const workerLoyaltyTier =
+    workerCompletedJobsCount >= 30 ? { name: 'Gold', rate: 5, nextAt: null as number | null } :
+    workerCompletedJobsCount >= 5 ? { name: 'Silver', rate: 8, nextAt: 30 } :
+    { name: 'Bronze', rate: 10, nextAt: 5 };
   const workerTotalEarned = jobs
     .filter(j => j.workerId === currentUser.id && j.status === JobStatus.APPROVED)
     .reduce((sum, j) => sum + (j.price - j.commission), 0);
 
   // Stats dashboard calculations
-  const totalCommisionAll = jobs
+  const totalJobCommission = jobs
     .filter(j => j.status === JobStatus.APPROVED)
     .reduce((sum, j) => sum + j.commission, 0);
+  const totalQuoteCommission = quotes
+    .filter(q => q.status === 'approved' && q.commission)
+    .reduce((sum, q) => sum + (q.commission || 0), 0);
+  const totalCommisionAll = totalJobCommission + totalQuoteCommission;
   const totalLockedEscrow = jobs
     .filter(j => j.status !== JobStatus.APPROVED)
     .reduce((sum, j) => sum + j.price, 0);
@@ -169,6 +200,41 @@ export default function Dashboard() {
   const workersCount = users.filter(u => u.type !== UserType.CLIENT && u.type !== UserType.ADMIN).length;
 
   // Helper function to render simulated Google Maps path tracker
+  // Builds month-by-month growth data (new user signups and platform
+  // revenue/commission earned) for the Admin statistics diagrams.
+  const buildGrowthData = () => {
+    const monthMap: Record<string, { month: string; newUsers: number; revenue: number }> = {};
+
+    users.forEach(u => {
+      if (u.type === UserType.ADMIN || !u.registrationDate) return;
+      const d = new Date(u.registrationDate);
+      if (isNaN(d.getTime())) return;
+      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      if (!monthMap[key]) monthMap[key] = { month: key, newUsers: 0, revenue: 0 };
+      monthMap[key].newUsers += 1;
+    });
+
+    jobs.forEach(j => {
+      if (j.status !== JobStatus.APPROVED || !j.createdAt) return;
+      const d = new Date(j.createdAt);
+      if (isNaN(d.getTime())) return;
+      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      if (!monthMap[key]) monthMap[key] = { month: key, newUsers: 0, revenue: 0 };
+      monthMap[key].revenue += j.commission;
+    });
+
+    quotes.forEach(q => {
+      if (q.status !== 'approved' || !q.commission || !q.createdAt) return;
+      const d = new Date(q.createdAt);
+      if (isNaN(d.getTime())) return;
+      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      if (!monthMap[key]) monthMap[key] = { month: key, newUsers: 0, revenue: 0 };
+      monthMap[key].revenue += q.commission;
+    });
+
+    return Object.values(monthMap).sort((a, b) => a.month.localeCompare(b.month));
+  };
+
   const renderSimulatedMap = (job: Job) => {
     let progressPercent = 0;
     let label = 'Preparing';
@@ -190,6 +256,10 @@ export default function Dashboard() {
       progressPercent = 100;
       label = 'Completed - Pending Release';
       color = 'text-emerald-600 font-bold';
+    } else if (job.status === JobStatus.CLIENT_APPROVED) {
+      progressPercent = 100;
+      label = 'Client Approved - Pending Admin Payout';
+      color = 'text-purple-600 font-bold';
     }
 
     return (
@@ -304,46 +374,100 @@ export default function Dashboard() {
       {/* 1. ADMIN DASHBOARD PANELS             */}
       {/* ===================================== */}
       {currentUser.type === UserType.ADMIN && (
+        <div className="space-y-6">
+
+          {/* Colorful Summary Stat Cards */}
+          <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
+            {[
+              { label: 'Total Users', value: users.length.toLocaleString(), bg: 'bg-indigo-600', icon: Users },
+              { label: 'Total Workers', value: workersCount.toLocaleString(), bg: 'bg-emerald-600', icon: HardHat },
+              { label: 'Total Clients', value: clientsCount.toLocaleString(), bg: 'bg-amber-500', icon: UserCheck },
+              { label: 'Total Projects', value: jobs.length.toLocaleString(), bg: 'bg-blue-600', icon: Briefcase },
+              { label: 'Total Revenue', value: `${jobs.filter(j => j.status === JobStatus.APPROVED).reduce((s, j) => s + j.price, 0).toLocaleString()} RWF`, bg: 'bg-rose-600', icon: DollarSign },
+              { label: 'Commission (10%)', value: `${totalCommisionAll.toLocaleString()} RWF`, bg: 'bg-teal-600', icon: Percent }
+            ].map((card, i) => (
+              <div key={i} className={`${card.bg} text-white rounded-2xl p-4 shadow-sm`}>
+                <div className="flex items-center justify-between">
+                  <card.icon className="w-5 h-5 opacity-80" />
+                </div>
+                <p className="text-xl font-extrabold mt-2 truncate">{card.value}</p>
+                <p className="text-xxs uppercase font-bold opacity-90 tracking-wide">{card.label}</p>
+              </div>
+            ))}
+          </div>
+
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
           
           {/* Side Tabs Navigation (3 cols) */}
-          <div className="lg:col-span-3 space-y-1.5">
-            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider px-2 mb-2">Executive Desk</p>
+          <div className="lg:col-span-3 space-y-4">
             {[
-              { id: 'stats', label: 'Feasibility Stats', count: null, icon: BarChart2 },
-              { id: 'users', label: 'Users & Audits', count: adminPendingUsers.length, icon: UserCheck },
-              { id: 'products', label: 'Manage Products', count: null, icon: Plus },
-              { id: 'projects', label: 'Manage Projects', count: null, icon: Briefcase },
-              { id: 'brochures', label: 'Manage Brochures', count: brochures.length, icon: FileText },
-              { id: 'escrow', label: 'Escrow Ledger', count: adminPendingJobs.length + adminDisputedJobs.length, icon: Landmark },
-              { id: 'quotes', label: 'Material Inquiries', count: adminPendingQuotes.length, icon: Percent },
-              { id: 'advisory', label: 'Consultancy Board', count: consultancies.filter(c => !c.reply).length, icon: MessageSquare },
-              { id: 'clientRequests', label: 'Client Requests', count: (clientRequests || []).filter(r => !r.isRead).length, icon: Bell },
-              { id: 'homepage', label: 'Homepage Settings', count: null, icon: Layout }
-            ].map((tab) => {
-              const Icon = tab.icon;
-              return (
-                <button
-                  key={tab.id}
-                  onClick={() => setAdminTab(tab.id as any)}
-                  className={`w-full text-left px-4 py-3 rounded-xl text-xs font-bold uppercase tracking-wider transition-all border flex items-center justify-between ${
-                    adminTab === tab.id
-                      ? 'bg-blue-800 text-white border-blue-800 shadow-md'
-                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                  }`}
-                >
-                  <span className="flex items-center gap-2">
-                    <Icon className="w-4 h-4 shrink-0" />
-                    {tab.label}
-                  </span>
-                  {tab.count !== null && tab.count > 0 && (
-                    <span className="bg-rose-500 text-white text-[10px] px-2 py-0.5 rounded-full font-bold">
-                      {tab.count}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
+              {
+                group: 'Main', items: [
+                  { id: 'stats', label: 'Dashboard', count: null, icon: BarChart2 },
+                  { id: 'users', label: 'Users & Approvals', count: adminPendingUsers.length, icon: UserCheck }
+                ]
+              },
+              {
+                group: 'Services', items: [
+                  { id: 'quotes', label: 'Quotation Requests', count: adminPendingQuotes.length, icon: Percent },
+                  { id: 'stage', label: 'Stage Program', count: stageApplications.filter(a => a.paymentStatus === 'paid' && a.status === 'submitted').length, icon: GraduationCap },
+                  { id: 'projects', label: 'Projects Management', count: null, icon: Briefcase },
+                  { id: 'advisory', label: 'Consultancy Board', count: consultancies.filter(c => !c.reply).length, icon: MessageSquare }
+                ]
+              },
+              {
+                group: 'Products', items: [
+                  { id: 'products', label: 'Products Management', count: null, icon: Plus },
+                  { id: 'brochures', label: 'Brochures', count: brochures.length, icon: FileText }
+                ]
+              },
+              {
+                group: 'Finance', items: [
+                  { id: 'escrow', label: 'Escrow & Disputes', count: adminPendingJobs.length + adminDisputedJobs.length, icon: Landmark }
+                ]
+              },
+              {
+                group: 'Communication', items: [
+                  { id: 'clientRequests', label: 'Client Requests', count: (clientRequests || []).filter(r => !r.isRead).length, icon: Bell }
+                ]
+              },
+              {
+                group: 'System', items: [
+                  { id: 'homepage', label: 'Homepage Settings', count: null, icon: Layout },
+                  { id: 'security', label: 'Security', count: null, icon: Lock }
+                ]
+              }
+            ].map((section) => (
+              <div key={section.group}>
+                <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider px-2 mb-1.5">{section.group}</p>
+                <div className="space-y-1">
+                  {section.items.map((tab) => {
+                    const Icon = tab.icon;
+                    return (
+                      <button
+                        key={tab.id}
+                        onClick={() => setAdminTab(tab.id as any)}
+                        className={`w-full text-left px-4 py-2.5 rounded-xl text-xs font-bold uppercase tracking-wider transition-all border flex items-center justify-between ${
+                          adminTab === tab.id
+                            ? 'bg-blue-800 text-white border-blue-800 shadow-md'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2">
+                          <Icon className="w-4 h-4 shrink-0" />
+                          {tab.label}
+                        </span>
+                        {tab.count !== null && tab.count > 0 && (
+                          <span className="bg-rose-500 text-white text-[10px] px-2 py-0.5 rounded-full font-bold">
+                            {tab.count}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
           </div>
 
           {/* Tab Content Display (9 cols) */}
@@ -361,7 +485,7 @@ export default function Dashboard() {
                   <div className="bg-slate-50 border border-slate-200 rounded-2xl p-5 shadow-xs">
                     <span className="text-xs text-slate-400 font-bold block uppercase tracking-wider">Total Commisions Earned</span>
                     <span className="text-2xl font-extrabold text-blue-900 mt-1 block">{(totalCommisionAll).toLocaleString()} RWF</span>
-                    <span className="text-[10px] text-slate-500 mt-1 block">10% Platform escrow service fee</span>
+                    <span className="text-[10px] text-slate-500 mt-1 block">Platform escrow fee (Loyalty Tiers: 10% / 8% / 5%)</span>
                   </div>
 
                   <div className="bg-slate-50 border border-slate-200 rounded-2xl p-5 shadow-xs">
@@ -402,6 +526,43 @@ export default function Dashboard() {
                     </div>
                   </div>
                 </div>
+
+                {/* Growth Diagrams */}
+                <div className="border-t border-slate-100 pt-6 grid grid-cols-1 lg:grid-cols-2 gap-6">
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wide mb-4">Kwiyongera kw'Abakoresha (buri kwezi)</h4>
+                    {buildGrowthData().length === 0 ? (
+                      <p className="text-xs text-slate-400 italic">Nta makuru ahagije kugira ngo hagaragazwe ishusho.</p>
+                    ) : (
+                      <ResponsiveContainer width="100%" height={220}>
+                        <LineChart data={buildGrowthData()}>
+                          <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                          <XAxis dataKey="month" tick={{ fontSize: 10 }} />
+                          <YAxis allowDecimals={false} tick={{ fontSize: 10 }} />
+                          <Tooltip />
+                          <Line type="monotone" dataKey="newUsers" name="Abashya biyandikishije" stroke="#1e3a8a" strokeWidth={2} />
+                        </LineChart>
+                      </ResponsiveContainer>
+                    )}
+                  </div>
+
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wide mb-4">Amafaranga y'Umusaruro (RWF, buri kwezi)</h4>
+                    {buildGrowthData().length === 0 ? (
+                      <p className="text-xs text-slate-400 italic">Nta makuru ahagije kugira ngo hagaragazwe ishusho.</p>
+                    ) : (
+                      <ResponsiveContainer width="100%" height={220}>
+                        <BarChart data={buildGrowthData()}>
+                          <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                          <XAxis dataKey="month" tick={{ fontSize: 10 }} />
+                          <YAxis tick={{ fontSize: 10 }} />
+                          <Tooltip />
+                          <Bar dataKey="revenue" name="Umusaruro (RWF)" fill="#059669" radius={[4, 4, 0, 0]} />
+                        </BarChart>
+                      </ResponsiveContainer>
+                    )}
+                  </div>
+                </div>
               </div>
             )}
 
@@ -435,6 +596,18 @@ export default function Dashboard() {
                           <p className="text-[10px] text-slate-500 mt-1 font-mono">
                             Email: {user.email} • Phone: {user.phone} • ID: {user.idNumber}
                           </p>
+                          {user.idDocumentUrl ? (
+                            <a
+                              href={user.idDocumentUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-[10px] text-blue-700 hover:underline font-bold inline-flex items-center gap-1 mt-1"
+                            >
+                              <FileText className="w-3 h-3" /> Reba Dosiye ya ID/Passport Yoherejwe
+                            </a>
+                          ) : (
+                            <p className="text-[10px] text-rose-500 font-bold mt-1">⚠ Nta dosiye ya ID yoherejwe</p>
+                          )}
                           {user.specialty && (
                             <div className="mt-2 text-xxs bg-white border rounded p-2 text-slate-600 space-y-1">
                               <div>Specialty: <strong>{user.specialty}</strong></div>
@@ -586,17 +759,34 @@ export default function Dashboard() {
                           </span>
                         </div>
                       </div>
-                      <button
-                        onClick={async () => {
-                          if (confirm('Delete this brochure document?')) {
-                            await deleteBrochureByAdmin(b.id);
-                            alert('Brochure deleted');
-                          }
-                        }}
-                        className="text-rose-600 hover:text-rose-700 hover:bg-rose-50 p-2 rounded-lg border border-slate-200 bg-white"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                      <div className="flex gap-2">
+                        <button
+                          onClick={() => {
+                            incrementBrochureDownload(b.id);
+                            if (b.fileUrl) {
+                              window.open(b.fileUrl, '_blank');
+                            } else {
+                              triggerFileDownload(b.name, b.category);
+                            }
+                          }}
+                          className="text-blue-600 hover:text-blue-700 hover:bg-blue-50 p-2 rounded-lg border border-slate-200 bg-white"
+                          title="View / Download PDF"
+                        >
+                          <Download className="w-4 h-4" />
+                        </button>
+                        <button
+                          onClick={async () => {
+                            if (confirm('Delete this brochure document?')) {
+                              await deleteBrochureByAdmin(b.id);
+                              alert('Brochure deleted');
+                            }
+                          }}
+                          className="text-rose-600 hover:text-rose-700 hover:bg-rose-50 p-2 rounded-lg border border-slate-200 bg-white"
+                          title="Delete"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -615,7 +805,10 @@ export default function Dashboard() {
                   <p className="text-xs text-slate-400 italic">No contract agreements are registered on the platform.</p>
                 ) : (
                   <div className="space-y-4">
-                    {jobs.map(job => (
+                    {[...jobs].sort((a, b) => {
+                      const rank = (s: typeof a.status) => s === JobStatus.APPROVED ? 1 : 0;
+                      return rank(a.status) - rank(b.status);
+                    }).map(job => (
                       <div key={job.id} className="p-4 rounded-xl border border-slate-200 flex flex-col justify-between gap-4">
                         <div className="flex justify-between items-start flex-wrap gap-2">
                           <div>
@@ -632,10 +825,11 @@ export default function Dashboard() {
                             </span>
                             <span className={`text-[9px] font-bold px-2 py-0.5 rounded-full mt-1 inline-block uppercase tracking-wider ${
                               job.status === JobStatus.APPROVED ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' :
+                              job.status === JobStatus.CLIENT_APPROVED ? 'bg-purple-50 text-purple-800 border border-purple-200 animate-pulse' :
                               job.status === JobStatus.DISPUTED ? 'bg-red-50 text-red-800 border border-red-200' :
                               job.status === JobStatus.PENDING ? 'bg-slate-100 text-slate-600' : 'bg-blue-50 text-blue-800 animate-pulse'
                             }`}>
-                              {job.status}
+                              {job.status === JobStatus.CLIENT_APPROVED ? 'AWAITING ADMIN PAYOUT REVIEW' : job.status}
                             </span>
                           </div>
                         </div>
@@ -643,24 +837,59 @@ export default function Dashboard() {
                         {/* Interactive Admin override */}
                         <div className="pt-3 border-t border-slate-100 flex justify-between items-center gap-2 flex-wrap text-xxs">
                           <span className="text-slate-500 font-medium">
-                            Platform Cut (10%): <strong>{job.commission.toLocaleString()} RWF</strong>
+                            Platform Cut ({Math.round((job.commission / job.price) * 100)}%): <strong>{job.commission.toLocaleString()} RWF</strong>
                           </span>
                           
                           <div className="flex gap-2">
-                            {job.status === JobStatus.PENDING && (
+                            <button
+                              onClick={async () => {
+                                if (!confirm(`Emeza ko ushaka gusiba burundu aya masezerano "${job.title}"? Iki gikorwa ntikizasubizwa inyuma.`)) return;
+                                await deleteJobByAdmin(job.id);
+                              }}
+                              className="bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 font-bold uppercase px-2.5 py-1.5 rounded-md flex items-center gap-1"
+                            >
+                              <Trash2 className="w-3 h-3" /> Siba
+                            </button>
+                            {['escrow_deposited', 'travelling', 'arrived', 'working'].includes(job.status) && (
                               <button
-                                onClick={() => {
-                                  updateJobStatus(job.id, JobStatus.ESCROW_DEPOSITED);
-                                  alert('Deposited manually');
-                                }}
-                                className="bg-blue-800 hover:bg-blue-900 text-white font-bold uppercase px-3 py-2 rounded-md shadow-sm"
+                                onClick={() => setExpandedMapJobId(expandedMapJobId === job.id ? null : job.id)}
+                                className="bg-slate-800 hover:bg-slate-900 text-white font-bold uppercase px-2.5 py-1.5 rounded-md flex items-center gap-1"
                               >
-                                Confirm Bank/Momo Deposit Received
+                                <MapPin className="w-3 h-3" /> {expandedMapJobId === job.id ? 'Hisha GPS' : 'Reba GPS'}
                               </button>
+                            )}
+                            {job.status === JobStatus.PENDING && (
+                              <>
+                                {job.paymentReceiptUrl && (
+                                  <a
+                                    href={job.paymentReceiptUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="bg-emerald-50 border border-emerald-300 text-emerald-800 font-bold uppercase px-2.5 py-1.5 rounded-md flex items-center gap-1"
+                                  >
+                                    <FileText className="w-3 h-3" /> Reba Inyemezabuguzi
+                                  </a>
+                                )}
+                                <button
+                                  onClick={() => {
+                                    updateJobStatus(job.id, JobStatus.ESCROW_DEPOSITED);
+                                    alert('Deposited manually');
+                                  }}
+                                  className="bg-blue-800 hover:bg-blue-900 text-white font-bold uppercase px-3 py-2 rounded-md shadow-sm"
+                                >
+                                  Confirm Bank/Momo Deposit Received
+                                </button>
+                              </>
                             )}
                             
                             {job.status === JobStatus.DISPUTED && (
                               <>
+                                {job.progressUpdates.length > 0 && (
+                                  <div className="w-full bg-red-50 border border-red-200 rounded-lg p-2.5 mb-2 text-xxs text-red-900">
+                                    <strong className="block uppercase text-[9px] tracking-wide mb-1">Impamvu y'ikibazo (raporo ya nyuma):</strong>
+                                    "{job.progressUpdates[job.progressUpdates.length - 1].comment}"
+                                  </div>
+                                )}
                                 <button
                                   onClick={() => {
                                     resolveDisputeByAdmin(job.id, 'release');
@@ -683,6 +912,62 @@ export default function Dashboard() {
                             )}
                           </div>
                         </div>
+
+                        {expandedMapJobId === job.id && (
+                          <LiveJobMap liveLocation={job.liveLocation} destination={job.location} />
+                        )}
+
+                        {job.status === JobStatus.CLIENT_APPROVED && (
+                          <div className="pt-3 border-t border-purple-100 bg-purple-50/50 -mx-4 -mb-4 px-4 pb-4 rounded-b-xl">
+                            <p className="text-xxs font-bold uppercase text-purple-800 tracking-wide mb-2 flex items-center gap-1.5">
+                              <ShieldCheck className="w-3.5 h-3.5" /> Umukiriya yemeje — Suzuma raporo mbere yo kwishyura
+                            </p>
+                            {job.progressUpdates.length === 0 ? (
+                              <p className="text-xxs text-slate-400 italic mb-2">Nta raporo (amafoto/video) umukozi yashyizeho kuri aka kazi.</p>
+                            ) : (
+                              <div className="space-y-2 max-h-48 overflow-y-auto pr-1 mb-3">
+                                {job.progressUpdates.map(pu => (
+                                  <div key={pu.id} className="p-2 rounded-lg bg-white border border-purple-100 text-xxs flex gap-2">
+                                    {pu.videoUrl && (
+                                      <video src={pu.videoUrl} controls className="w-20 h-12 rounded object-cover shrink-0 bg-black" />
+                                    )}
+                                    {pu.imageUrl && (
+                                      <img src={pu.imageUrl} className="w-12 h-12 rounded object-cover shrink-0 bg-slate-100" />
+                                    )}
+                                    <div>
+                                      <p className="font-semibold text-slate-800">"{pu.comment}"</p>
+                                      <span className="text-[9px] text-slate-400 block mt-0.5">{new Date(pu.timestamp).toLocaleTimeString()}</span>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                            <div className="flex gap-2">
+                              <button
+                                onClick={() => {
+                                  if (!confirm(`Emeza ko wasuzumye raporo kandi wishyura ${Math.round(job.price * 0.9).toLocaleString()} RWF kuri ${job.workerName}?`)) return;
+                                  resolveDisputeByAdmin(job.id, 'release');
+                                  alert('Amafaranga yoherejwe ku mukozi. Akazi karangiye.');
+                                }}
+                                className="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold uppercase text-xxs px-3 py-2 rounded-md flex items-center justify-center gap-1.5"
+                              >
+                                <Award className="w-3.5 h-3.5" /> Emeza Raporo & Ohereza Amafaranga
+                              </button>
+                              <button
+                                onClick={() => {
+                                  const reason = prompt('Sobanura impamvu utemeranya na raporo (Admin dispute):');
+                                  if (!reason || !reason.trim()) return;
+                                  addProgressUpdate(job.id, `⚠ IKIBAZO CYATANZWE NA ADMIN: ${reason}`);
+                                  updateJobStatus(job.id, JobStatus.DISPUTED);
+                                  alert('Aka kazi kashyizwe mu bibazo (Disputed) kugira ngo gasuzumwe byimbitse.');
+                                }}
+                                className="bg-red-600 hover:bg-red-700 text-white font-bold uppercase text-xxs px-3 py-2 rounded-md"
+                              >
+                                Ikibazo Kirahari
+                              </button>
+                            </div>
+                          </div>
+                        )}
 
                       </div>
                     ))}
@@ -711,11 +996,22 @@ export default function Dashboard() {
                             <span className={`text-[9px] font-bold px-2 py-0.5 rounded-full ${
                               quote.status === 'pending' ? 'bg-amber-100 text-amber-800' :
                               quote.status === 'replied' ? 'bg-blue-100 text-blue-800' : 'bg-emerald-100 text-emerald-800'
+                            
                             }`}>
                               {quote.status.toUpperCase()}
                             </span>
+                            <button
+                              onClick={async () => {
+                                if (confirm('Ese urifuza gusiba iki gisabwa cy\'igiciro?')) {
+                                  await deleteQuoteByAdmin(quote.id);
+                                }
+                              }}
+                              className="text-rose-600 hover:text-rose-700 p-1"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
                           </div>
-                          
+                                                      
                           <h4 className="font-bold text-sm text-slate-900 mt-1">
                             {quote.productName}
                           </h4>
@@ -729,32 +1025,53 @@ export default function Dashboard() {
 
                         {/* Admin Offer form */}
                         {!quote.isRepliedByAdmin ? (
-                          <div className="pt-3 border-t border-slate-100 flex items-center gap-2">
-                            <div className="relative flex-1 max-w-xs">
-                              <span className="absolute left-2.5 top-2 text-slate-400 font-bold text-xs">RWF</span>
-                              <input
-                                type="number"
-                                placeholder="Negotiated Bulk Price Offer"
-                                value={repliedPrices[quote.id] || ''}
-                                onChange={(e) => setRepliedPrices({ ...repliedPrices, [quote.id]: e.target.value })}
-                                className="w-full pl-10 pr-2 py-1.5 rounded border border-slate-300 text-xs focus:ring-1 focus:ring-emerald-500 text-slate-800"
-                              />
+                          <div className="pt-3 border-t border-slate-100">
+                            <div className="flex items-center gap-2">
+                              <div className="relative flex-1 max-w-xs">
+                                <span className="absolute left-2.5 top-2 text-slate-400 font-bold text-xs">RWF</span>
+                                <input
+                                  type="number"
+                                  placeholder="Negotiated Bulk Price Offer"
+                                  value={repliedPrices[quote.id] || ''}
+                                  onChange={(e) => setRepliedPrices({ ...repliedPrices, [quote.id]: e.target.value })}
+                                  className="w-full pl-10 pr-2 py-1.5 rounded border border-slate-300 text-xs focus:ring-1 focus:ring-emerald-500 text-slate-800"
+                                />
+                              </div>
+                              <button
+                                onClick={() => {
+                                  const val = repliedPrices[quote.id];
+                                  if (!val) return;
+                                  replyQuoteByAdmin(quote.id, Number(val));
+                                  alert('Bulk negotiated offer sent!');
+                                }}
+                                className="bg-emerald-600 hover:bg-emerald-700 text-white text-xxs font-bold uppercase tracking-wider px-3.5 py-2.5 rounded-md"
+                              >
+                                Send Price Offer
+                              </button>
                             </div>
-                            <button
-                              onClick={() => {
-                                const val = repliedPrices[quote.id];
-                                if (!val) return;
-                                replyQuoteByAdmin(quote.id, Number(val));
-                                alert('Bulk negotiated offer sent!');
-                              }}
-                              className="bg-emerald-600 hover:bg-emerald-700 text-white text-xxs font-bold uppercase tracking-wider px-3.5 py-2.5 rounded-md"
-                            >
-                              Send Price Offer
-                            </button>
+                            {!!Number(repliedPrices[quote.id]) && (
+                              <p className="text-[10px] text-slate-400 mt-1.5 pl-1">
+                                Platform commission (10%): <strong>{Math.round(Number(repliedPrices[quote.id]) * 0.1).toLocaleString()} RWF</strong>
+                                {' • '}Supplier receives: <strong>{Math.round(Number(repliedPrices[quote.id]) * 0.9).toLocaleString()} RWF</strong>
+                              </p>
+                            )}
                           </div>
                         ) : (
-                          <div className="text-xxs text-slate-500 bg-white p-2 border rounded">
-                            Price offered to Client: <strong>{quote.priceOfferedByAdmin?.toLocaleString()} RWF</strong>
+                          <div className="text-xxs text-slate-500 bg-white p-3 border rounded flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                            <div>
+                              Price offered to Client: <strong className="text-slate-900 font-bold">{quote.priceOfferedByAdmin?.toLocaleString()} RWF</strong>
+                              {quote.commission != null && (
+                                <span className="block sm:inline sm:ml-2 text-slate-400">
+                                  (Commission: {quote.commission.toLocaleString()} RWF • Supplier: {(quote.priceOfferedByAdmin! - quote.commission).toLocaleString()} RWF)
+                                </span>
+                              )}
+                            </div>
+                            <button
+                              onClick={() => triggerQuotationDownload(quote)}
+                              className="px-3 py-1.5 bg-blue-800 hover:bg-blue-900 text-white rounded text-xxs font-bold flex items-center gap-1 self-start sm:self-auto"
+                            >
+                              <Download className="w-3 h-3" /> Download PDF Quote
+                            </button>
                           </div>
                         )}
 
@@ -762,6 +1079,84 @@ export default function Dashboard() {
                     ))}
                   </div>
                 )}
+              </div>
+            )}
+
+            {/* STAGE PROGRAM TAB */}
+            {adminTab === 'stage' && (
+              <div className="space-y-6">
+                <div>
+                  <h3 className="text-lg font-bold text-slate-900 uppercase flex items-center gap-2">
+                    <GraduationCap className="w-5 h-5" /> Stage / Internship Program
+                  </h3>
+                  <p className="text-xs text-slate-500">Manage company internship postings and review paid student applications.</p>
+                </div>
+
+                {/* New posting form */}
+                <StagePostingForm onCreate={addStagePostingByAdmin} />
+
+                {/* Existing postings */}
+                <div>
+                  <h4 className="font-bold text-xs uppercase text-slate-500 mb-2">Open Postings ({stagePostings.length})</h4>
+                  <div className="space-y-2">
+                    {stagePostings.map(p => (
+                      <div key={p.id} className="p-3 rounded-lg border border-slate-200 flex items-center justify-between text-xs bg-slate-50">
+                        <div>
+                          <p className="font-bold text-slate-800">{p.title} — {p.companyName}</p>
+                          <p className="text-slate-400 text-xxs">{p.field} • {p.location} • {p.durationWeeks}w • {p.slots} slot(s)</p>
+                        </div>
+                        <button onClick={() => deleteStagePostingByAdmin(p.id)} className="text-rose-600 hover:text-rose-700 p-1">
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                    {stagePostings.length === 0 && (
+                      <p className="text-xs text-slate-400 italic py-2">No postings yet — add one above.</p>
+                    )}
+                  </div>
+                </div>
+
+                {/* Applications */}
+                <div>
+                  <h4 className="font-bold text-xs uppercase text-slate-500 mb-2">
+                    Applications ({stageApplications.filter(a => a.paymentStatus === 'paid').length} paid)
+                  </h4>
+                  <div className="space-y-2">
+                    {stageApplications.filter(a => a.paymentStatus === 'paid').map(app => (
+                      <div key={app.id} className="p-3 rounded-lg border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                        <div>
+                          <p className="font-bold text-slate-800">{app.studentName} • {app.studentPhone}</p>
+                          <p className="text-slate-500">{app.school} — {app.fieldOfStudy}</p>
+                          <p className="text-slate-400 text-xxs">{app.postingTitle}</p>
+                          {app.motivation && <p className="text-slate-600 italic mt-1">"{app.motivation}"</p>}
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className={`px-2 py-0.5 rounded text-xxs font-bold uppercase ${
+                            app.status === 'placed' ? 'bg-blue-50 text-blue-700' :
+                            app.status === 'rejected' ? 'bg-rose-50 text-rose-700' : 'bg-slate-100 text-slate-600'
+                          }`}>
+                            {app.status}
+                          </span>
+                          {app.status === 'submitted' && (
+                            <>
+                              <button onClick={() => updateStageApplicationStatus(app.id, 'placed')}
+                                className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-xxs font-bold uppercase">
+                                Placed
+                              </button>
+                              <button onClick={() => updateStageApplicationStatus(app.id, 'rejected')}
+                                className="px-2.5 py-1 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded text-xxs font-bold uppercase">
+                                Reject
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                    {stageApplications.filter(a => a.paymentStatus === 'paid').length === 0 && (
+                      <p className="text-xs text-slate-400 italic py-2">No paid applications yet.</p>
+                    )}
+                  </div>
+                </div>
               </div>
             )}
 
@@ -924,6 +1319,111 @@ export default function Dashboard() {
                     className="bg-blue-800 hover:bg-blue-900 text-white font-bold uppercase text-xs px-4 py-2.5 rounded-lg shadow"
                   >
                     Save Changes
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* SECURITY TAB */}
+            {adminTab === 'security' && (
+              <div className="space-y-6 max-w-md">
+                <div>
+                  <h3 className="text-lg font-bold text-slate-900 uppercase">Umutekano wa Konti</h3>
+                  <p className="text-xs text-slate-500">
+                    Umwanya umwe gusa wo kwinjira nka Admin ushobora gukora icyarimwe. Niba winjiye
+                    kuri telefoni ndetse ukinjira kuri mudasobwa, uwabanje azasohoka byikora.
+                    Dashboard izisohoka nawe ubwawe niba wafunze iyi paji.
+                  </p>
+                </div>
+
+                {passwordMessage && (
+                  <div className={`text-xs font-semibold px-4 py-3 rounded-xl ${
+                    passwordMessage.type === 'success' ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-rose-50 text-rose-700 border border-rose-200'
+                  }`}>
+                    {passwordMessage.text}
+                  </div>
+                )}
+
+                <form
+                  className="space-y-4"
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setPasswordMessage(null);
+                    if (newPasswordInput !== confirmPasswordInput) {
+                      setPasswordMessage({ type: 'error', text: 'Password nshya ntizihuye n\'iyo wongeye kwandika.' });
+                      return;
+                    }
+                    if (newPasswordInput.length < 8) {
+                      setPasswordMessage({ type: 'error', text: 'Password nshya igomba kuba nibura inyuguti/imibare 8.' });
+                      return;
+                    }
+                    try {
+                      await changeAdminPassword(currentPasswordInput, newPasswordInput);
+                      setPasswordMessage({ type: 'success', text: 'Password yahinduwe neza! Uyikoreshe ubutaha winjira.' });
+                      setCurrentPasswordInput('');
+                      setNewPasswordInput('');
+                      setConfirmPasswordInput('');
+                    } catch (err: any) {
+                      setPasswordMessage({ type: 'error', text: err.message || 'Byanze. Ongera ugerageze.' });
+                    }
+                  }}
+                >
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">
+                      Password ya Kera
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      value={currentPasswordInput}
+                      onChange={(e) => setCurrentPasswordInput(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm focus:ring-1 focus:ring-blue-500 text-slate-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">
+                      Password Nshya
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      minLength={8}
+                      value={newPasswordInput}
+                      onChange={(e) => setNewPasswordInput(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm focus:ring-1 focus:ring-blue-500 text-slate-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">
+                      Ongera Wandike Password Nshya
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      minLength={8}
+                      value={confirmPasswordInput}
+                      onChange={(e) => setConfirmPasswordInput(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm focus:ring-1 focus:ring-blue-500 text-slate-800"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="bg-blue-800 hover:bg-blue-900 text-white font-bold uppercase text-xs px-4 py-2.5 rounded-lg shadow"
+                  >
+                    Hindura Password
+                  </button>
+                </form>
+
+                <div className="pt-4 border-t border-slate-200">
+                  <button
+                    onClick={() => {
+                      if (confirm('Urashaka gusohoka muri Dashboard ubu?')) {
+                        logout();
+                      }
+                    }}
+                    className="text-rose-600 hover:text-rose-800 font-bold uppercase text-xs"
+                  >
+                    Sohoka muri Dashboard ubu
                   </button>
                 </div>
               </div>
@@ -1322,19 +1822,32 @@ export default function Dashboard() {
                                 >
                                   Transmit Official Response
                                 </button>
-                                
-                                <button
-                                  type="button"
-                                  onClick={async () => {
-                                    if (confirm('Mark this request as unread?')) {
-                                      await updateClientRequest(req.id, { isRead: false });
+
+                                <div className="flex items-center gap-3">
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      if (confirm('Mark this request as unread?')) {
+                                        await updateClientRequest(req.id, { isRead: false });
+                                        setSelectedReqId(null);
+                                      }
+                                    }}
+                                    className="text-slate-500 hover:text-slate-700 text-[10px] font-bold uppercase tracking-wider"
+                                  >
+                                    Mark as Unread
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      if (!confirm(`Emeza ko ushaka gusiba burundu iri tangazo "${req.title}"? Iki gikorwa ntikizasubizwa inyuma.`)) return;
+                                      await deleteClientRequest(req.id);
                                       setSelectedReqId(null);
-                                    }
-                                  }}
-                                  className="text-slate-500 hover:text-slate-700 text-[10px] font-bold uppercase tracking-wider"
-                                >
-                                  Mark as Unread
-                                </button>
+                                    }}
+                                    className="flex items-center gap-1 text-red-600 hover:text-red-800 text-[10px] font-bold uppercase tracking-wider"
+                                  >
+                                    <Trash2 className="w-3 h-3" /> Siba
+                                  </button>
+                                </div>
                               </div>
                             </div>
                           </div>
@@ -1359,6 +1872,8 @@ export default function Dashboard() {
             )}
 
           </div>
+
+        </div>
 
         </div>
       )}
@@ -1441,6 +1956,7 @@ export default function Dashboard() {
                             <span className="font-bold text-slate-900 text-base block">{job.price.toLocaleString()} RWF</span>
                             <span className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full mt-1.5 inline-block uppercase tracking-wider ${
                               job.status === JobStatus.APPROVED ? 'bg-emerald-100 text-emerald-800' :
+                              job.status === JobStatus.CLIENT_APPROVED ? 'bg-purple-100 text-purple-800' :
                               job.status === JobStatus.DISPUTED ? 'bg-red-100 text-red-800' :
                               job.status === JobStatus.PENDING ? 'bg-slate-100 text-slate-600' : 'bg-blue-100 text-blue-800 animate-pulse'
                             }`}>
@@ -1451,15 +1967,36 @@ export default function Dashboard() {
 
                         {/* Progress details if worker is active */}
                         {job.status !== JobStatus.PENDING && job.status !== JobStatus.APPROVED && (
-                          <div className="mt-4 pt-4 border-t border-slate-100 grid grid-cols-1 md:grid-cols-2 gap-6">
-                            
+                          <div className="mt-4 pt-4 border-t border-slate-100">
                             {/* Simulated map tracker */}
                             <div>
                               <p className="text-[10px] font-bold text-slate-400 uppercase mb-2">Live Status Tracking</p>
                               {renderSimulatedMap(job)}
+                              <div className="mt-2">
+                                <LiveJobMap liveLocation={job.liveLocation} destination={job.location} />
+                              </div>
+                              {job.status !== JobStatus.DISPUTED && (
+                                <button
+                                  onClick={() => {
+                                    const reason = prompt('Sobanura ikibazo ufite kuri uyu mukozi/akazi (Admin azabimenya ako kanya):');
+                                    if (!reason || !reason.trim()) return;
+                                    addProgressUpdate(job.id, `⚠ IKIBAZO CYATANZWE N'UMUKIRIYA: ${reason}`);
+                                    updateJobStatus(job.id, JobStatus.DISPUTED);
+                                    alert('Ikibazo cyoherejwe kuri Admin. Bazagikemura vuba.');
+                                  }}
+                                  className="mt-2 w-full text-xxs font-bold uppercase py-2 rounded-lg border border-red-300 text-red-700 hover:bg-red-50"
+                                >
+                                  ⚠ Menyesha Ikibazo Ako Kanya
+                                </button>
+                              )}
                             </div>
+                          </div>
+                        )}
 
-                            {/* Recent progress updates uploaded */}
+                        {/* Progress reports (photos/videos/comments) — always visible once work has begun,
+                            including after final approval, so the client retains a permanent record. */}
+                        {job.status !== JobStatus.PENDING && (
+                          <div className="mt-4 pt-4 border-t border-slate-100">
                             <div>
                               <p className="text-[10px] font-bold text-slate-400 uppercase mb-2">Latest Site Photos & Logs</p>
                               {job.progressUpdates.length === 0 ? (
@@ -1468,7 +2005,12 @@ export default function Dashboard() {
                                 <div className="space-y-3 max-h-40 overflow-y-auto pr-2">
                                   {job.progressUpdates.map(pu => (
                                     <div key={pu.id} className="p-2.5 rounded-lg bg-white border border-slate-200 text-xs flex gap-2">
-                                      <img src={pu.imageUrl} className="w-10 h-10 rounded object-cover shrink-0 bg-slate-100" />
+                                      {pu.videoUrl && (
+                                        <video src={pu.videoUrl} controls className="w-16 h-10 rounded object-cover shrink-0 bg-black" />
+                                      )}
+                                      {pu.imageUrl && (
+                                        <img src={pu.imageUrl} className="w-10 h-10 rounded object-cover shrink-0 bg-slate-100" />
+                                      )}
                                       <div>
                                         <p className="font-bold text-slate-800">"{pu.comment}"</p>
                                         <span className="text-[9px] text-slate-400 block mt-0.5">{new Date(pu.timestamp).toLocaleTimeString()}</span>
@@ -1494,19 +2036,64 @@ export default function Dashboard() {
                                 </span>
                               </div>
                             </div>
-                            <button
-                              onClick={() => {
-                                setMomoJob(job);
-                                setMomoStatus('idle');
-                                setMomoPin('');
-                                setMomoSmsText('');
-                                setMomoTxId('');
-                              }}
-                              className="bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-600 hover:to-amber-700 text-slate-900 font-extrabold text-xs uppercase tracking-wider px-4 py-2.5 rounded-xl flex items-center gap-1.5 shadow-sm border border-amber-400 shrink-0 self-stretch md:self-auto justify-center transition-all duration-200"
-                            >
-                              <Smartphone className="w-4 h-4 text-slate-950" />
-                              Kwishyura na MoMo
-                            </button>
+                            <div className="flex flex-col gap-2 shrink-0 self-stretch md:self-auto">
+                              <button
+                                onClick={() => {
+                                  setMomoJob(job);
+                                  setMomoStatus('idle');
+                                  setMomoPin('');
+                                  setMomoSmsText('');
+                                  setMomoTxId('');
+                                }}
+                                className="bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-600 hover:to-amber-700 text-slate-900 font-extrabold text-xs uppercase tracking-wider px-4 py-2.5 rounded-xl flex items-center gap-1.5 shadow-sm border border-amber-400 justify-center transition-all duration-200"
+                              >
+                                <Smartphone className="w-4 h-4 text-slate-950" />
+                                Kwishyura na MoMo
+                              </button>
+
+                              {job.paymentReceiptUrl ? (
+                                <a
+                                  href={job.paymentReceiptUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="text-xxs font-bold text-emerald-700 underline text-center"
+                                >
+                                  ✅ Inyemezabuguzi yoherejwe — itegerejwe kwemezwa na Admin
+                                </a>
+                              ) : (
+                                <>
+                                  <input
+                                    type="file"
+                                    accept="image/*,.pdf,application/pdf"
+                                    id={`receipt-upload-${job.id}`}
+                                    className="hidden"
+                                    onChange={async (e) => {
+                                      const file = e.target.files?.[0];
+                                      if (!file) return;
+                                      try {
+                                        const base64String: string = await new Promise((resolve, reject) => {
+                                          const reader = new FileReader();
+                                          reader.onloadend = () => resolve(reader.result as string);
+                                          reader.onerror = reject;
+                                          reader.readAsDataURL(file);
+                                        });
+                                        const url = await uploadFile(file.name, file.type, base64String);
+                                        await submitPaymentReceipt(job.id, url);
+                                        alert('Inyemezabuguzi yoherejwe kuri Admin! Bazayigenzura vuba.');
+                                      } catch (err: any) {
+                                        alert(err.message || 'Kwohereza inyemezabuguzi byanze.');
+                                      }
+                                    }}
+                                  />
+                                  <label
+                                    htmlFor={`receipt-upload-${job.id}`}
+                                    className="cursor-pointer text-xxs font-bold text-slate-600 hover:text-slate-900 underline text-center"
+                                  >
+                                    Cyangwa: nishyuye hanze (MoMo/PayPal) — ohereza inyemezabuguzi (PDF/ifoto)
+                                  </label>
+                                </>
+                              )}
+                            </div>
                           </div>
                         )}
 
@@ -1514,17 +2101,17 @@ export default function Dashboard() {
                         {job.status === JobStatus.COMPLETED && (
                           <div className="mt-4 p-4 bg-emerald-50 text-emerald-900 rounded-xl border border-emerald-100 text-xs flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
                             <div>
-                              <strong>Deliverables complete:</strong> {job.workerName} completed the construction. Please review and release the escrow funds.
+                              <strong>Deliverables complete:</strong> {job.workerName} completed the construction. Please review the reports above and confirm.
                             </div>
                             <div className="flex gap-2">
                               <button
                                 onClick={() => {
-                                  updateJobStatus(job.id, JobStatus.APPROVED);
-                                  alert('Funds released! Thank you for using Manason Engineering.');
+                                  updateJobStatus(job.id, JobStatus.CLIENT_APPROVED);
+                                  alert('Byemejwe! Admin azasuzuma raporo mbere yo kohereza amafaranga ku mukozi.');
                                 }}
                                 className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold uppercase px-3.5 py-2 rounded-lg"
                               >
-                                Approve Work & Release Escrow
+                                Confirm Work Completed
                               </button>
                               <button
                                 onClick={() => {
@@ -1539,8 +2126,18 @@ export default function Dashboard() {
                           </div>
                         )}
 
+                        {job.status === JobStatus.CLIENT_APPROVED && (
+                          <div className="mt-4 p-4 bg-purple-50 text-purple-900 rounded-xl border border-purple-100 text-xs flex items-center gap-3">
+                            <ShieldCheck className="w-5 h-5 text-purple-600 shrink-0" />
+                            <div>
+                              <strong className="block">Byemejwe na wewe — Admin ubu arasuzuma.</strong>
+                              Admin arimo gusuzuma raporo/amafoto/video by'akazi mbere yo kohereza amafaranga ku mukozi. Uzamenyeshwa ako kanya bimara kurangira.
+                            </div>
+                          </div>
+                        )}
+
                         {/* Dual Reviews & ratings form */}
-                        {job.status === JobStatus.APPROVED && !job.clientRating && (
+                        {(job.status === JobStatus.APPROVED || job.status === JobStatus.CLIENT_APPROVED) && !job.clientRating && (
                           <div className="mt-4 pt-4 border-t border-slate-100 space-y-3 text-xs">
                             <p className="font-bold text-slate-900 uppercase">Write verified review for {job.workerName}</p>
                             
@@ -1585,7 +2182,7 @@ export default function Dashboard() {
                         )}
 
                         {/* Review already logged */}
-                        {job.status === JobStatus.APPROVED && job.clientRating && (
+                        {(job.status === JobStatus.APPROVED || job.status === JobStatus.CLIENT_APPROVED) && job.clientRating && (
                           <div className="mt-3 p-3 bg-slate-50 text-slate-700 rounded-lg text-xs">
                             <span className="font-bold uppercase tracking-wider text-[10px] text-slate-400 block mb-1">Your Verified Feedback</span>
                             <div className="flex items-center gap-1 text-amber-500 mb-1">
@@ -1626,24 +2223,31 @@ export default function Dashboard() {
                           </p>
                         </div>
 
-                        <div className="text-right">
+                        <div className="text-right flex flex-col items-end gap-2 shrink-0">
                           {quote.isRepliedByAdmin ? (
                             <>
                               <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider block">Admin Negotiated Price Offer</span>
                               <span className="font-bold text-slate-900 text-sm block mt-0.5">{quote.priceOfferedByAdmin?.toLocaleString()} RWF</span>
                               
+                              <button
+                                onClick={() => triggerQuotationDownload(quote)}
+                                className="bg-blue-800 hover:bg-blue-900 text-white text-[10px] font-bold uppercase tracking-wider px-3 py-1.5 rounded flex items-center gap-1.5 shadow"
+                              >
+                                <Download className="w-3.5 h-3.5" /> Download PDF Quotation
+                              </button>
+
                               {quote.status === 'replied' ? (
                                 <button
                                   onClick={() => {
                                     approveQuoteByClient(quote.id);
                                     alert('Purchase order secured! Invoice sent.');
                                   }}
-                                  className="mt-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xxs font-bold uppercase tracking-wider px-3 py-1.5 rounded"
+                                  className="bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold uppercase tracking-wider px-3 py-1.5 rounded"
                                 >
                                   Approve & Secure Purchase Order
                                 </button>
                               ) : (
-                                <span className="text-[10px] text-emerald-600 bg-emerald-50 px-2.5 py-1 rounded font-bold border border-emerald-200 mt-2 inline-block">
+                                <span className="text-[10px] text-emerald-600 bg-emerald-50 px-2.5 py-1 rounded font-bold border border-emerald-200 inline-block">
                                   ✓ Order Secured & Paid
                                 </span>
                               )}
@@ -1726,7 +2330,11 @@ export default function Dashboard() {
                         <button
                           onClick={() => {
                             incrementBrochureDownload(b.id);
-                            triggerFileDownload(b.name, b.category);
+                            if (b.fileUrl) {
+                              window.open(b.fileUrl, '_blank');
+                            } else {
+                              triggerFileDownload(b.name, b.category);
+                            }
                           }}
                           className="bg-blue-800 hover:bg-blue-900 text-white text-xxs font-bold uppercase px-3.5 py-2.5 rounded-lg flex items-center gap-1 shadow"
                         >
@@ -1835,6 +2443,28 @@ export default function Dashboard() {
             {/* WORKER CONTRACTS TAB */}
             {workerTab === 'contracts' && (
               <div className="space-y-6">
+                {/* Loyalty Tier badge */}
+                <div className={`rounded-xl p-4 border flex items-center justify-between flex-wrap gap-3 ${
+                  workerLoyaltyTier.name === 'Gold' ? 'bg-amber-50 border-amber-200' :
+                  workerLoyaltyTier.name === 'Silver' ? 'bg-slate-100 border-slate-300' :
+                  'bg-orange-50 border-orange-200'
+                }`}>
+                  <div>
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block">Your Loyalty Tier</span>
+                    <span className="text-lg font-extrabold text-slate-900">{workerLoyaltyTier.name} — {workerLoyaltyTier.rate}% commission</span>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      {workerCompletedJobsCount} completed job{workerCompletedJobsCount !== 1 ? 's' : ''}
+                      {workerLoyaltyTier.nextAt !== null && (
+                        <> • {workerLoyaltyTier.nextAt - workerCompletedJobsCount} more to reach the next tier</>
+                      )}
+                    </p>
+                  </div>
+                  <Award className={`w-8 h-8 ${
+                    workerLoyaltyTier.name === 'Gold' ? 'text-amber-500' :
+                    workerLoyaltyTier.name === 'Silver' ? 'text-slate-400' : 'text-orange-400'
+                  }`} />
+                </div>
+
                 <div>
                   <h3 className="text-lg font-bold text-slate-900 uppercase">My Active Client Construction Contracts</h3>
                   <p className="text-xs text-slate-500">Respond to client hires, transition project steps, and post masonry logs.</p>
@@ -1869,7 +2499,7 @@ export default function Dashboard() {
                             <span className="text-[10px] text-slate-400 uppercase font-bold block">Contract Escrow Value</span>
                             <span className="font-bold text-slate-900 text-base block mt-0.5">{job.price.toLocaleString()} RWF</span>
                             <span className="text-[10px] text-emerald-600 font-medium block mt-0.5">
-                              Your earnings (after 10% platform fee): <strong>{(job.price - job.commission).toLocaleString()} RWF</strong>
+                              Your earnings (after {Math.round((job.commission / job.price) * 100)}% platform fee): <strong>{(job.price - job.commission).toLocaleString()} RWF</strong>
                             </span>
                           </div>
                         </div>
@@ -1885,7 +2515,7 @@ export default function Dashboard() {
                         )}
 
                         {/* Live Tracking Status Transition form */}
-                        {job.status !== JobStatus.PENDING && job.status !== JobStatus.APPROVED && job.status !== JobStatus.COMPLETED && (
+                        {job.status !== JobStatus.PENDING && job.status !== JobStatus.APPROVED && job.status !== JobStatus.COMPLETED && job.status !== JobStatus.CLIENT_APPROVED && (
                           <div className="mt-4 pt-4 border-t border-slate-100 space-y-4">
                             <p className="text-xs font-bold text-slate-900 uppercase">Live Site Tracking Panel</p>
                             
@@ -1932,27 +2562,112 @@ export default function Dashboard() {
                               <div className="bg-white p-4 rounded-xl border border-slate-200 space-y-3">
                                 <h5 className="font-bold text-xxs uppercase text-slate-500 tracking-wide">Upload Progress Update</h5>
                                 
-                                <div className="flex gap-2">
+                                <input
+                                  type="text"
+                                  placeholder="E.g., Finished placing foundation cement rods. Ready for bricklaying."
+                                  value={progressComment[job.id] || ''}
+                                  onChange={(e) => setProgressComment({ ...progressComment, [job.id]: e.target.value })}
+                                  className="w-full px-3 py-2 rounded border border-slate-300 text-xs text-slate-800"
+                                />
+
+                                <div className="flex items-center gap-2 flex-wrap">
                                   <input
-                                    type="text"
-                                    placeholder="E.g., Finished placing foundation cement rods. Ready for bricklaying."
-                                    value={progressComment[job.id] || ''}
-                                    onChange={(e) => setProgressComment({ ...progressComment, [job.id]: e.target.value })}
-                                    className="flex-1 px-3 py-2 rounded border border-slate-300 text-xs text-slate-800"
+                                    type="file"
+                                    accept="image/*"
+                                    id={`progress-photo-${job.id}`}
+                                    className="hidden"
+                                    onChange={async (e) => {
+                                      const file = e.target.files?.[0];
+                                      if (!file) return;
+                                      setIsUploadingProgressPhoto(prev => ({ ...prev, [job.id]: true }));
+                                      try {
+                                        const base64String: string = await new Promise((resolve, reject) => {
+                                          const reader = new FileReader();
+                                          reader.onloadend = () => resolve(reader.result as string);
+                                          reader.onerror = reject;
+                                          reader.readAsDataURL(file);
+                                        });
+                                        const url = await uploadFile(file.name, file.type, base64String);
+                                        setProgressPhotoUrl(prev => ({ ...prev, [job.id]: url }));
+                                      } catch (err: any) {
+                                        alert(err.message || 'Kwohereza ifoto byanze.');
+                                      } finally {
+                                        setIsUploadingProgressPhoto(prev => ({ ...prev, [job.id]: false }));
+                                      }
+                                    }}
                                   />
+                                  <label
+                                    htmlFor={`progress-photo-${job.id}`}
+                                    className="cursor-pointer text-xxs font-bold uppercase px-3 py-2 rounded border border-slate-300 text-slate-600 hover:bg-slate-50 flex items-center gap-1.5"
+                                  >
+                                    <Image className="w-3.5 h-3.5" />
+                                    {isUploadingProgressPhoto[job.id]
+                                      ? 'Kohereza...'
+                                      : progressPhotoUrl[job.id]
+                                        ? '✅ Ifoto Yoherejwe'
+                                        : 'Shyiramo Ifoto y\'Akazi'}
+                                  </label>
+
+                                  <input
+                                    type="file"
+                                    accept="video/*"
+                                    id={`progress-video-${job.id}`}
+                                    className="hidden"
+                                    onChange={async (e) => {
+                                      const file = e.target.files?.[0];
+                                      if (!file) return;
+                                      setIsUploadingProgressVideo(prev => ({ ...prev, [job.id]: true }));
+                                      try {
+                                        const base64String: string = await new Promise((resolve, reject) => {
+                                          const reader = new FileReader();
+                                          reader.onloadend = () => resolve(reader.result as string);
+                                          reader.onerror = reject;
+                                          reader.readAsDataURL(file);
+                                        });
+                                        const url = await uploadFile(file.name, file.type, base64String);
+                                        setProgressVideoUrl(prev => ({ ...prev, [job.id]: url }));
+                                      } catch (err: any) {
+                                        alert(err.message || 'Kwohereza video byanze.');
+                                      } finally {
+                                        setIsUploadingProgressVideo(prev => ({ ...prev, [job.id]: false }));
+                                      }
+                                    }}
+                                  />
+                                  <label
+                                    htmlFor={`progress-video-${job.id}`}
+                                    className="cursor-pointer text-xxs font-bold uppercase px-3 py-2 rounded border border-slate-300 text-slate-600 hover:bg-slate-50 flex items-center gap-1.5"
+                                  >
+                                    <Play className="w-3.5 h-3.5" />
+                                    {isUploadingProgressVideo[job.id]
+                                      ? 'Kohereza...'
+                                      : progressVideoUrl[job.id]
+                                        ? '✅ Video Yoherejwe'
+                                        : 'Shyiramo Video y\'Akazi'}
+                                  </label>
+
                                   <button
                                     onClick={() => {
                                       const comment = progressComment[job.id];
                                       if (!comment) return;
-                                      addProgressUpdate(job.id, comment);
+                                      addProgressUpdate(job.id, comment, progressPhotoUrl[job.id], progressVideoUrl[job.id]);
                                       setProgressComment({ ...progressComment, [job.id]: '' });
-                                      alert('Progress update and simulated site photo posted to client!');
+                                      setProgressPhotoUrl(prev => ({ ...prev, [job.id]: '' }));
+                                      setProgressVideoUrl(prev => ({ ...prev, [job.id]: '' }));
+                                      alert('Raporo y\'akazi yoherejwe ku mukiriya!');
                                     }}
-                                    className="bg-slate-900 text-white text-xxs font-bold uppercase px-4 rounded"
+                                    className="bg-slate-900 text-white text-xxs font-bold uppercase px-4 py-2 rounded"
                                   >
                                     Upload Report
                                   </button>
                                 </div>
+
+                                {progressPhotoUrl[job.id] && (
+                                  <img src={progressPhotoUrl[job.id]} alt="Progress" className="w-full h-32 object-cover rounded-lg border border-slate-200" />
+                                )}
+
+                                {progressVideoUrl[job.id] && (
+                                  <video src={progressVideoUrl[job.id]} controls className="w-full h-40 object-cover rounded-lg border border-slate-200 bg-black" />
+                                )}
 
                                 {/* Mark Job Completed */}
                                 <button
@@ -1969,6 +2684,23 @@ export default function Dashboard() {
 
                             {/* Simulated maps visualization */}
                             {renderSimulatedMap(job)}
+                            <div className="mt-2">
+                              <LiveJobMap liveLocation={job.liveLocation} destination={job.location} />
+                            </div>
+                            {job.status !== JobStatus.DISPUTED && (
+                              <button
+                                onClick={() => {
+                                  const reason = prompt('Sobanura ikibazo ufite kuri uyu mukiriya/akazi (Admin azabimenya ako kanya):');
+                                  if (!reason || !reason.trim()) return;
+                                  addProgressUpdate(job.id, `⚠ IKIBAZO CYATANZWE N'UMUKOZI: ${reason}`);
+                                  updateJobStatus(job.id, JobStatus.DISPUTED);
+                                  alert('Ikibazo cyoherejwe kuri Admin. Bazagikemura vuba.');
+                                }}
+                                className="mt-2 w-full text-xxs font-bold uppercase py-2 rounded-lg border border-red-300 text-red-700 hover:bg-red-50"
+                              >
+                                ⚠ Menyesha Ikibazo Ako Kanya
+                              </button>
+                            )}
 
                           </div>
                         )}
@@ -1978,7 +2710,16 @@ export default function Dashboard() {
                           <div className="mt-4 p-3 bg-slate-100 text-slate-700 rounded-xl text-xs flex gap-2">
                             <Check className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" />
                             <div>
-                              <strong>Awaiting Client Approval:</strong> Work marked completed. Funds are securely locked in Manason escrow. Payment releases immediately upon client or admin confirmation.
+                              <strong>Awaiting Client Approval:</strong> Work marked completed. Funds are securely locked in Manason escrow. Payment releases after client and admin confirmation.
+                            </div>
+                          </div>
+                        )}
+
+                        {job.status === JobStatus.CLIENT_APPROVED && (
+                          <div className="mt-4 p-3 bg-purple-50 text-purple-800 rounded-xl text-xs flex gap-2">
+                            <ShieldCheck className="w-4 h-4 text-purple-600 shrink-0 mt-0.5" />
+                            <div>
+                              <strong>Umukiriya Yemeje!</strong> Ubu Admin arasuzuma raporo z'akazi kawe. Amafaranga azoherezwa vuba nyuma yo gusuzumwa.
                             </div>
                           </div>
                         )}
@@ -2111,6 +2852,68 @@ export default function Dashboard() {
                         className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
                       />
                     </div>
+
+                    {/* Portfolio Gallery — photos of past completed work */}
+                    <div className="md:col-span-2 pt-4 border-t border-slate-100">
+                      <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">
+                        Portfolio — Photos of Past Work
+                      </label>
+                      <p className="text-xxs text-slate-400 mb-3">
+                        Show clients real examples of jobs you've completed. These appear on your public profile card.
+                      </p>
+
+                      <div className="grid grid-cols-3 sm:grid-cols-4 gap-3 mb-3">
+                        {(currentUser.portfolioImages || []).map((url, idx) => (
+                          <div key={idx} className="relative group aspect-square rounded-lg overflow-hidden border border-slate-200">
+                            <img src={url} alt={`Portfolio ${idx + 1}`} className="w-full h-full object-cover" />
+                            <button
+                              onClick={async () => {
+                                const updated = (currentUser.portfolioImages || []).filter((_, i) => i !== idx);
+                                await updateUserProfile(currentUser.id, { portfolioImages: updated });
+                              }}
+                              className="absolute top-1 right-1 w-5 h-5 rounded-full bg-slate-900/70 text-white text-xs flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
+                            >
+                              ✕
+                            </button>
+                          </div>
+                        ))}
+
+                        <input
+                          type="file"
+                          accept="image/*"
+                          id="portfolio-photo-upload"
+                          className="hidden"
+                          onChange={async (e) => {
+                            const file = e.target.files?.[0];
+                            if (!file) return;
+                            setIsUploadingPortfolioPhoto(true);
+                            try {
+                              const base64String: string = await new Promise((resolve, reject) => {
+                                const reader = new FileReader();
+                                reader.onloadend = () => resolve(reader.result as string);
+                                reader.onerror = reject;
+                                reader.readAsDataURL(file);
+                              });
+                              const url = await uploadFile(file.name, file.type, base64String);
+                              const updated = [...(currentUser.portfolioImages || []), url];
+                              await updateUserProfile(currentUser.id, { portfolioImages: updated });
+                            } catch (err: any) {
+                              alert(err.message || 'Photo upload failed.');
+                            } finally {
+                              setIsUploadingPortfolioPhoto(false);
+                              e.target.value = '';
+                            }
+                          }}
+                        />
+                        <label
+                          htmlFor="portfolio-photo-upload"
+                          className="aspect-square rounded-lg border-2 border-dashed border-slate-300 hover:border-blue-400 flex flex-col items-center justify-center gap-1 text-slate-400 hover:text-blue-600 cursor-pointer text-xxs font-bold text-center px-1"
+                        >
+                          <Image className="w-5 h-5" />
+                          {isUploadingPortfolioPhoto ? 'Uploading...' : 'Add Photo'}
+                        </label>
+                      </div>
+                    </div>
                   </div>
 
                   <button
@@ -2174,9 +2977,20 @@ export default function Dashboard() {
                     className="w-full px-3 py-2 border rounded-xl text-sm bg-white"
                   >
                     <option value="Cement">Cement</option>
-                    <option value="Bricks & Blocks">Bricks & Blocks</option>
-                    <option value="Roofing Sheets">Roofing Sheets</option>
-                    <option value="Steel Rods">Steel Rods</option>
+                    <option value="Clay Bricks & Roof Tiles">Clay Bricks & Roof Tiles</option>
+                    <option value="Steel Products">Steel Products</option>
+                    <option value="Concrete Blocks & Concrete Products">Concrete Blocks & Concrete Products</option>
+                    <option value="Ceramic Tiles">Ceramic Tiles</option>
+                    <option value="Aluminium Windows & Doors">Aluminium Windows & Doors</option>
+                    <option value="Glass Products">Glass Products</option>
+                    <option value="Granite & Natural Stone">Granite & Natural Stone</option>
+                    <option value="Paints">Paints</option>
+                    <option value="Waterproofing & Construction Chemicals">Waterproofing & Construction Chemicals</option>
+                    <option value="PVC Pipes & Plumbing">PVC Pipes & Plumbing</option>
+                    <option value="Water Pumps">Water Pumps</option>
+                    <option value="Roofing Materials">Roofing Materials</option>
+                    <option value="Construction Equipment">Construction Equipment</option>
+                    <option value="Hardware & Building Materials">Hardware & Building Materials</option>
                     <option value="Aggregates & Sand">Aggregates & Sand</option>
                   </select>
                 </div>
@@ -2198,19 +3012,72 @@ export default function Dashboard() {
                   type="text"
                   value={productModal.supplier}
                   onChange={(e) => setProductModal({ ...productModal, supplier: e.target.value })}
-                  placeholder="e.g. Cimerwa Factory"
+                  placeholder="e.g. CIMERWA"
+                  list="rwanda-suppliers-list"
                   className="w-full px-3 py-2 border rounded-xl text-sm"
                 />
+                <datalist id="rwanda-suppliers-list">
+                  <option value="CIMERWA" /><option value="Prime Cement Ltd" /><option value="PPC Rwanda" />
+                  <option value="Simba Cement Rwanda" /><option value="Kigali Cement Company" /><option value="Anjia Cement Ltd" />
+                  <option value="Ruliba Clays Ltd" /><option value="AXWA Ltd" />
+                  <option value="SteelRwa" /><option value="Kigali Steel Ltd" /><option value="Roofings Group Rwanda" />
+                  <option value="Gorilla Bricks Ltd" /><option value="Real Contractors Ltd" /><option value="Fair Construction Ltd" />
+                  <option value="Casabg Ltd" /><option value="BTN Manufacturing" /><option value="Terra Construction Ltd" />
+                  <option value="S&H Industries Ltd" /><option value="Integrated Infrastructures Company (IIC)" />
+                  <option value="Rwanda Ceramics" /><option value="Rwanda Aluminium Ltd" /><option value="HomeFix Rwanda" />
+                  <option value="Rwanda Glass Ltd" /><option value="East African Granite Industries" />
+                  <option value="Master Paints Rwanda" /><option value="Sadolin Paints Rwanda" /><option value="Sika Rwanda" />
+                  <option value="Polypipes Rwanda" /><option value="Davis & Shirtliff Rwanda" /><option value="Trust Industries Rwanda" />
+                  <option value="CFAO Mobility Rwanda" />
+                  <option value="SP Rwanda" /><option value="BAHO Hardware" /><option value="Alpha Hardware" />
+                  <option value="Royal Hardware" /><option value="Century Hardware" /><option value="Top Five Hardware" />
+                  <option value="Akagera Business Group" /><option value="Garasi Hardware" /><option value="Sofaru Hardware" />
+                  <option value="Bricotech Hardware" /><option value="Fixit Hardware" />
+                  <option value="Building Equipments and Materials Supply (BEMS/Duhange)" />
+                  <option value="Quincaillerie Gloria" /><option value="Quincaillerie Merci Seigneur" />
+                  <option value="Quincaillerie Metalic" /><option value="Quincaillerie Reoboth" /><option value="Quincaillerie Right Vision" />
+                </datalist>
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-slate-600 mb-1 uppercase">Image URL</label>
+                <label className="block text-xs font-bold text-slate-600 mb-1 uppercase">Ifoto y'Igicuruzwa</label>
                 <input
-                  type="text"
-                  value={productModal.image}
-                  onChange={(e) => setProductModal({ ...productModal, image: e.target.value })}
-                  className="w-full px-3 py-2 border rounded-xl text-sm font-mono"
+                  type="file"
+                  accept="image/*"
+                  id="product-photo-upload-input"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    setProductModal(prev => ({ ...prev, isUploadingImage: true }));
+                    try {
+                      const base64String: string = await new Promise((resolve, reject) => {
+                        const reader = new FileReader();
+                        reader.onloadend = () => resolve(reader.result as string);
+                        reader.onerror = reject;
+                        reader.readAsDataURL(file);
+                      });
+                      const url = await uploadFile(file.name, file.type, base64String);
+                      setProductModal(prev => ({ ...prev, image: url, isUploadingImage: false }));
+                    } catch (err: any) {
+                      alert(err.message || 'Kohereza ifoto byanze.');
+                      setProductModal(prev => ({ ...prev, isUploadingImage: false }));
+                    }
+                  }}
                 />
+                <label
+                  htmlFor="product-photo-upload-input"
+                  className="border-2 border-dashed border-slate-300 rounded-xl p-4 flex flex-col items-center justify-center text-center cursor-pointer hover:bg-slate-50 transition-colors"
+                >
+                  {productModal.image ? (
+                    <img src={productModal.image} alt="Preview" className="w-full h-28 object-cover rounded-lg mb-2" />
+                  ) : (
+                    <Upload className="w-7 h-7 text-slate-400 mb-1" />
+                  )}
+                  <p className="text-xs font-semibold text-slate-700">
+                    {productModal.isUploadingImage ? 'Kohereza...' : productModal.image ? 'Hindura Ifoto' : 'Kanda Wongeremo Ifoto'}
+                  </p>
+                </label>
               </div>
 
               <div>
@@ -2431,6 +3298,56 @@ export default function Dashboard() {
                 />
               </div>
 
+              {/* Real PDF File selection input */}
+              <div className="bg-slate-50 border border-slate-200 border-dashed rounded-2xl p-4 flex flex-col items-center">
+                <FileText className="w-8 h-8 text-slate-400 mb-2" />
+                <span className="text-xs text-slate-600 font-bold mb-1">Select Dossier PDF File</span>
+                <input
+                  type="file"
+                  accept=".pdf"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    if (file.type !== 'application/pdf') {
+                      alert('Only PDF documents are supported for technical dossiers.');
+                      return;
+                    }
+                    setBrochureModal(prev => ({ ...prev, isUploading: true }));
+                    try {
+                      const base64String: string = await new Promise((resolve, reject) => {
+                        const reader = new FileReader();
+                        reader.onloadend = () => resolve(reader.result as string);
+                        reader.onerror = reject;
+                        reader.readAsDataURL(file);
+                      });
+                      const url = await uploadFile(file.name, file.type, base64String);
+                      const computedSize = (file.size / (1024 * 1024)).toFixed(1) + ' MB';
+                      setBrochureModal(prev => ({ 
+                        ...prev, 
+                        fileUrl: url, 
+                        size: computedSize,
+                        name: prev.name || file.name.replace('.pdf', '')
+                      }));
+                    } catch (err: any) {
+                      alert(err.message || 'Error uploading file');
+                    } finally {
+                      setBrochureModal(prev => ({ ...prev, isUploading: false }));
+                    }
+                  }}
+                  className="text-xxs text-slate-500"
+                />
+                {brochureModal.isUploading && (
+                  <span className="text-xxs text-blue-600 font-bold animate-pulse mt-2">
+                    Uploading dossier PDF...
+                  </span>
+                )}
+                {brochureModal.fileUrl && (
+                  <span className="text-xxs text-emerald-600 font-bold mt-2 flex items-center gap-1">
+                    <CheckCircle2 className="w-3.5 h-3.5" /> PDF Secured Successfully
+                  </span>
+                )}
+              </div>
+
               <div className="flex gap-2 justify-end pt-2">
                 <button
                   onClick={() => setBrochureModal({ ...brochureModal, show: false })}
@@ -2439,19 +3356,21 @@ export default function Dashboard() {
                   Cancel
                 </button>
                 <button
+                  disabled={brochureModal.isUploading || !brochureModal.name}
                   onClick={async () => {
                     if (!brochureModal.name) return;
                     await addBrochureByAdmin({
                       name: brochureModal.name,
                       category: brochureModal.category,
-                      size: brochureModal.size
+                      size: brochureModal.size,
+                      fileUrl: brochureModal.fileUrl
                     });
-                    alert('Brochure file uploaded!');
+                    alert('Technical brochure / dossier successfully added!');
                     setBrochureModal({ ...brochureModal, show: false });
                   }}
-                  className="px-4 py-2 bg-blue-800 text-white rounded-lg text-xs font-bold uppercase"
+                  className="px-4 py-2 bg-blue-800 hover:bg-blue-900 disabled:bg-slate-300 text-white rounded-lg text-xs font-bold uppercase"
                 >
-                  Upload Brochure
+                  {brochureModal.isUploading ? 'Uploading...' : 'Upload Brochure'}
                 </button>
               </div>
             </div>
@@ -2555,7 +3474,7 @@ export default function Dashboard() {
                     <div className="bg-white p-3.5 rounded-xl border border-slate-100 text-xs text-slate-700 space-y-2">
                       <p className="font-medium text-slate-800">Koresha telefoni yawe ukande iyi kodi ikurikira ubashe koherereza Manason:</p>
                       <div className="flex items-center justify-between bg-slate-100 px-3 py-2 rounded-lg font-mono text-xs font-bold text-slate-900 select-all border">
-                        {momoProvider === 'MTN' ? '*182*8*1*0790009922#' : '*182*8*2*0790009922#'}
+                        {momoProvider === 'MTN' ? '*182*8*1*0785647676#' : '*182*8*2*0785647676#'}
                         <span className="text-[10px] text-slate-400 font-sans uppercase">MoMo Pay Code</span>
                       </div>
                       <p className="text-xxs text-slate-500 italic">
@@ -2587,7 +3506,7 @@ export default function Dashboard() {
                           <button
                             type="button"
                             onClick={() => {
-                              const sample = `Yezu we! TxId: MOMO-TX-483921. You have successfully transferred ${momoJob.price.toLocaleString()} RWF to MANASON ENGINEERING LTD (0790009922). New balance: 84,500 RWF.`;
+                              const sample = `Yezu we! TxId: MOMO-TX-483921. You have successfully transferred ${momoJob.price.toLocaleString()} RWF to MANASON ENGINEERING LTD (0785647676). New balance: 84,500 RWF.`;
                               setMomoSmsText(sample);
                               setMomoTxId('MOMO-TX-483921');
                             }}
@@ -2662,13 +3581,49 @@ export default function Dashboard() {
 
                       <button
                         type="button"
-                        onClick={() => {
+                        onClick={async () => {
                           if (!momoPhoneNumber.trim() || momoPhoneNumber.length < 8) {
                             alert('Nyamuneka injiza nimero ya telefoni iboneye.');
                             return;
                           }
-                          setMomoStatus('push_sent');
-                          setMomoPin('');
+                          try {
+                            const resp = await fetch('/api/momo/request-to-pay', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ jobId: momoJob.id, phone: momoPhoneNumber, amount: momoJob.price })
+                            });
+                            const data = await resp.json();
+                            if (!resp.ok) {
+                              alert(`MoMo ntibyakunze: ${data.error || 'Ikosa ritazwi'}`);
+                              return;
+                            }
+                            setMomoTxId(data.referenceId);
+                            // Real MoMo approval happens on the CLIENT's own phone (USSD/app
+                            // prompt) — we never collect their PIN. Poll MTN for the result.
+                            setMomoStatus('verifying');
+                            let confirmed = false;
+                            for (let attempt = 0; attempt < 20; attempt++) {
+                              await new Promise(resolve => setTimeout(resolve, 3000));
+                              const statusResp = await fetch(`/api/momo/status/${data.referenceId}`);
+                              const statusData = await statusResp.json();
+                              if (statusData.status === 'SUCCESSFUL') {
+                                confirmed = true;
+                                break;
+                              }
+                              if (statusData.status === 'FAILED') {
+                                break;
+                              }
+                            }
+                            if (confirmed) {
+                              await updateJobStatus(momoJob.id, JobStatus.ESCROW_DEPOSITED);
+                              setMomoStatus('success');
+                            } else {
+                              setMomoStatus('failed');
+                            }
+                          } catch (err: any) {
+                            alert(`MoMo ntibyakunze: ${err.message}`);
+                            setMomoStatus('idle');
+                          }
                         }}
                         className={`w-full font-bold uppercase text-xs py-3 rounded-xl shadow-md flex items-center justify-center gap-1.5 transition-all ${
                           momoProvider === 'MTN' 
@@ -2857,3 +3812,53 @@ export default function Dashboard() {
     </div>
   );
 }
+
+// Small self-contained form used inside the Admin "Stage Program" tab to
+// create a new company internship posting.
+function StagePostingForm({ onCreate }: { onCreate: (fields: any) => Promise<void> }) {
+  const [companyName, setCompanyName] = useState('');
+  const [title, setTitle] = useState('');
+  const [field, setField] = useState('');
+  const [location, setLocation] = useState('Kigali');
+  const [durationWeeks, setDurationWeeks] = useState(8);
+  const [slots, setSlots] = useState(1);
+  const [description, setDescription] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!companyName || !title || !field) return;
+    setSaving(true);
+    await onCreate({ companyName, title, field, location, durationWeeks, slots, description });
+    setSaving(false);
+    setCompanyName(''); setTitle(''); setField(''); setLocation('Kigali');
+    setDurationWeeks(8); setSlots(1); setDescription('');
+  };
+
+  return (
+    <form onSubmit={handleSubmit} className="p-4 rounded-xl border border-slate-200 bg-slate-50 space-y-3">
+      <h4 className="font-bold text-xs uppercase text-slate-500">New Stage Posting</h4>
+      <div className="grid sm:grid-cols-2 gap-3">
+        <input required placeholder="Company Name" value={companyName} onChange={e => setCompanyName(e.target.value)}
+          className="px-3 py-2 rounded-md border border-slate-300 text-xs" />
+        <input required placeholder="Posting Title (e.g. Site Supervision Stage)" value={title} onChange={e => setTitle(e.target.value)}
+          className="px-3 py-2 rounded-md border border-slate-300 text-xs" />
+        <input required placeholder="Field (e.g. Civil Engineering)" value={field} onChange={e => setField(e.target.value)}
+          className="px-3 py-2 rounded-md border border-slate-300 text-xs" />
+        <input placeholder="Location" value={location} onChange={e => setLocation(e.target.value)}
+          className="px-3 py-2 rounded-md border border-slate-300 text-xs" />
+        <input type="number" min={1} placeholder="Duration (weeks)" value={durationWeeks} onChange={e => setDurationWeeks(Number(e.target.value))}
+          className="px-3 py-2 rounded-md border border-slate-300 text-xs" />
+        <input type="number" min={1} placeholder="Slots" value={slots} onChange={e => setSlots(Number(e.target.value))}
+          className="px-3 py-2 rounded-md border border-slate-300 text-xs" />
+      </div>
+      <textarea rows={2} placeholder="Short description (optional)" value={description} onChange={e => setDescription(e.target.value)}
+        className="w-full px-3 py-2 rounded-md border border-slate-300 text-xs" />
+      <button type="submit" disabled={saving}
+        className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-lg font-bold text-xs uppercase tracking-wide disabled:opacity-50">
+        {saving ? 'Saving...' : 'Add Posting'}
+      </button>
+    </form>
+  );
+}
+

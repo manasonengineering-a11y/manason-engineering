@@ -19,7 +19,13 @@ export default function Marketplace() {
   const [quoteDetails, setQuoteDetails] = useState('');
   const [isQuoteSuccess, setIsQuoteSuccess] = useState(false);
 
-  const categories = ['All', 'Cement & Binding', 'Paints & Finishes', 'Steel & Metals', 'Bricks & Blocks'];
+  const categories = [
+    'All', 'Cement', 'Clay Bricks & Roof Tiles', 'Steel Products',
+    'Concrete Blocks & Concrete Products', 'Ceramic Tiles', 'Aluminium Windows & Doors',
+    'Glass Products', 'Granite & Natural Stone', 'Paints',
+    'Waterproofing & Construction Chemicals', 'PVC Pipes & Plumbing', 'Water Pumps',
+    'Roofing Materials', 'Construction Equipment', 'Hardware & Building Materials'
+  ];
 
   const filteredProducts = products.filter(p => {
     if (selectedCategory === 'All') return true;
@@ -135,25 +141,19 @@ export default function Marketplace() {
 
                   {/* Pricing / CTA Section */}
                   <div className="pt-4 mt-4 border-t border-slate-100">
-                    <div className="flex items-baseline justify-between mb-4">
+                    <div className="flex items-baseline justify-between mb-1">
                       <div>
                         <span className="text-slate-400 text-[10px] uppercase font-bold tracking-wider block">
-                          {product.isPromotion ? 'Promo Rate' : 'Market Rate'}
+                          {t('estimatedPriceLabel')}
                         </span>
-                        
-                        <div className="flex items-center gap-2">
-                          <span className="font-bold text-slate-900 text-lg">
-                            {product.isPromotion && product.promoPrice
-                              ? `${product.promoPrice.toLocaleString()} RWF`
-                              : `${product.price.toLocaleString()} RWF`}
+                        <span className="font-bold text-slate-900 text-lg">
+                          {(product.isPromotion && product.promoPrice ? product.promoPrice : product.price).toLocaleString()} RWF
+                        </span>
+                        {product.isPromotion && product.promoPrice && (
+                          <span className="ml-2 text-slate-400 text-xs line-through">
+                            {product.price.toLocaleString()} RWF
                           </span>
-                          
-                          {product.isPromotion && (
-                            <span className="text-slate-400 text-xs line-through">
-                              {product.price.toLocaleString()} RWF
-                            </span>
-                          )}
-                        </div>
+                        )}
                       </div>
 
                       {/* Live Price verification */}
@@ -161,6 +161,9 @@ export default function Marketplace() {
                         {t('livePrices')}
                       </span>
                     </div>
+                    <p className="text-[10px] text-slate-400 mb-3">
+                      {t('priceMayVaryNote')}
+                    </p>
 
                     <div className="space-y-2">
                       {/* Active Quote status notice */}
@@ -190,14 +193,14 @@ export default function Marketplace() {
                           onClick={() => setQuoteTarget(product)}
                           className="w-full py-2.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg font-bold text-xs tracking-wide uppercase shadow-sm transition-all"
                         >
-                          {t('requestPriceButton')}
+                          {t('requestQuoteButton')}
                         </button>
                       ) : (
                         <button
                           onClick={() => setIsAuthOpen(true)}
                           className="w-full py-2.5 bg-slate-200 text-slate-600 hover:bg-slate-300 rounded-lg font-bold text-xs tracking-wide uppercase transition-all"
                         >
-                          Login to Request Price
+                          {t('requestQuoteButton')}
                         </button>
                       )}
 
