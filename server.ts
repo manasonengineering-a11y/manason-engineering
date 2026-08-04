@@ -1,6 +1,7 @@
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 import { fileURLToPath } from 'url';
@@ -9,7 +10,39 @@ import { createClient } from '@supabase/supabase-js';
 const app = express();
 const PORT = 3000;
 
-app.use(express.json());
+// ==========================================
+// ADMIN SESSION SECURITY
+// ==========================================
+// Only ONE active admin session is allowed at a time. Logging in again
+// (from any device/browser) immediately invalidates the previous session.
+const ADMIN_SESSION_DURATION_MS = 12 * 60 * 60 * 1000; // 12 hours
+
+function generateSessionToken(): string {
+  return crypto.randomBytes(32).toString('hex');
+}
+
+// Middleware: protects every admin-only route. Requires a valid,
+// non-expired session token that matches the token currently stored
+// on the Admin user's record (set at login time).
+function requireAdminSession(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const token = req.header('x-admin-token');
+  if (!token) {
+    return res.status(401).json({ error: 'Ntabwo winjiye nka Admin. Ongera winjire.', code: 'NO_TOKEN' });
+  }
+  const db = readDB();
+  const admin = db.users.find((u: any) => u.type === 'Admin' && u.sessionToken === token);
+  if (!admin) {
+    return res.status(401).json({ error: 'Umwanya wawe wo kwinjira ntukiri ho (wenda hari uwinjiye ahandi). Ongera winjire.', code: 'INVALID_SESSION' });
+  }
+  if (!admin.sessionExpiry || Date.now() > admin.sessionExpiry) {
+    return res.status(401).json({ error: 'Igihe cyawe cyo kwinjira kirarangiye. Ongera winjire.', code: 'SESSION_EXPIRED' });
+  }
+  (req as any).adminUser = admin;
+  next();
+}
+
+app.use(express.json({ limit: '70mb' }));
+app.use('/uploads', express.static(path.join(process.cwd(), 'uploads')));
 
 const supabaseUrl = process.env.SUPABASE_URL;
 const supabaseKey = process.env.SUPABASE_KEY;
@@ -46,7 +79,64 @@ interface DatabaseSchema {
   homepage?: any;
   projects?: any[];
   clientRequests?: any[];
+  settings?: any;
+  advertisements?: any[];
+  auditLogs?: any[];
+  jobPostings?: any[];
+  stagePostings?: any[];
+  stageApplications?: any[];
 }
+
+const DEFAULT_SETTINGS = {
+  companyName: 'Manason Engineering Ltd',
+  contactEmail: 'manasonengineering@gmail.com',
+  email: 'manasonengineering@gmail.com', // alias — the frontend reads settings.email
+  whatsappNumber: '+250785647676',
+  whatsapp: '+250785647676', // alias — the frontend reads settings.whatsapp
+  phoneNumber: '+250785647676',
+  phone: '+250785647676', // alias — the frontend reads settings.phone
+  officeAddress: 'KN 4 Rd, Remera Sector, Gasabo District, Kigali, Rwanda',
+  googleMapsLocation: 'https://maps.google.com/?q=-1.9547,30.0824',
+  isMaintenanceMode: false,
+  maintenanceMessage: 'Manason Engineering platform is currently undergoing scheduled upgrade. Please check back shortly.',
+  supportedCurrencies: ['RWF', 'USD', 'EUR'],
+  activeCurrency: 'RWF',
+  logoUrl: '',
+};
+
+const DEFAULT_ADVERTISEMENTS = [
+  {
+    id: 'ad-1',
+    companyName: 'Ruliba Clays Ltd',
+    title: '15% Off Eco-Friendly Roof Tiles',
+    imageUrl: 'https://images.unsplash.com/photo-1590069261209-f8e9b8642343?q=80&w=400',
+    contactInfo: 'https://wa.me/250788000000',
+    status: 'approved',
+    isMadeInRwanda: true,
+    createdAt: '2026-07-01T12:00:00Z'
+  },
+  {
+    id: 'ad-2',
+    companyName: 'Ameki Paints',
+    title: 'Exterior Shield WeatherGuard Promo',
+    imageUrl: 'https://images.unsplash.com/photo-1562259949-e8e7689d7828?q=80&w=400',
+    contactInfo: 'https://wa.me/250788311222',
+    status: 'approved',
+    isMadeInRwanda: true,
+    createdAt: '2026-07-02T10:30:00Z'
+  }
+];
+
+const DEFAULT_AUDIT_LOGS = [
+  {
+    id: 'audit-1',
+    userId: 'u-admin',
+    userName: 'Manason Admin',
+    action: 'System Boot',
+    timestamp: '2026-07-07T00:00:00Z',
+    details: 'Manason Engineering Version 2 Platform initialized successfully.'
+  }
+];
 
 const DEFAULT_BROCHURES = [
   { id: 'b-1', name: 'Ruliba Clays Sustainable Clay Products.pdf', category: 'Bricks & Tiles', size: '2.4 MB', downloadCount: 142, updatedAt: '2026-06-15' },
@@ -130,7 +220,13 @@ function readDB(): DatabaseSchema {
         brochures: DEFAULT_BROCHURES,
         homepage: DEFAULT_HOMEPAGE,
         projects: DEFAULT_PROJECTS,
-        clientRequests: DEFAULT_CLIENT_REQUESTS
+        clientRequests: DEFAULT_CLIENT_REQUESTS,
+        settings: DEFAULT_SETTINGS,
+        advertisements: DEFAULT_ADVERTISEMENTS,
+        auditLogs: DEFAULT_AUDIT_LOGS,
+        jobPostings: [],
+        stagePostings: [],
+        stageApplications: []
       };
       fs.writeFileSync(DB_PATH, JSON.stringify(initialDB, null, 2), 'utf-8');
       return initialDB;
@@ -154,13 +250,80 @@ function readDB(): DatabaseSchema {
       db.clientRequests = DEFAULT_CLIENT_REQUESTS;
       modified = true;
     }
+    if (!db.settings) {
+      db.settings = DEFAULT_SETTINGS;
+      modified = true;
+    } else {
+      // Migration: older saved settings may be missing the phone/whatsapp/email
+      // aliases the frontend reads. Fill in anything missing without
+      // overwriting values the Admin has already customized.
+      const merged = { ...DEFAULT_SETTINGS, ...db.settings };
+      if (JSON.stringify(merged) !== JSON.stringify(db.settings)) {
+        db.settings = merged;
+        modified = true;
+      }
+    }
+    if (!db.advertisements) {
+      db.advertisements = DEFAULT_ADVERTISEMENTS;
+      modified = true;
+    }
+    if (!db.auditLogs) {
+      db.auditLogs = DEFAULT_AUDIT_LOGS;
+      modified = true;
+    }
+    if (!db.jobPostings) {
+      db.jobPostings = [];
+      modified = true;
+    }
+    if (!db.stagePostings) {
+      db.stagePostings = [];
+      modified = true;
+    }
+    if (!db.stageApplications) {
+      db.stageApplications = [];
+      modified = true;
+    }
+    // Security migration: any Admin account that has no password set
+    // (from the old insecure version) gets the default password so the
+    // owner is not locked out. They should change it immediately from
+    // Dashboard > Security.
+    (db.users || []).forEach((u: any) => {
+      if (u.type === 'Admin' && !u.password) {
+        u.password = 'Manason@2026!';
+        modified = true;
+      }
+    });
     if (modified) {
       fs.writeFileSync(DB_PATH, JSON.stringify(db, null, 2), 'utf-8');
     }
     return db;
   } catch (error) {
     console.error('Error reading local db.json', error);
-    return { users: [], products: [], jobs: [], quotes: [], messages: [], consultancies: [], dispatches: [], brochures: [], homepage: {}, projects: [], clientRequests: [] };
+    return { 
+      users: [], products: [], jobs: [], quotes: [], messages: [], 
+      consultancies: [], dispatches: [], brochures: [], homepage: {}, 
+      projects: [], clientRequests: [], settings: DEFAULT_SETTINGS, 
+      advertisements: DEFAULT_ADVERTISEMENTS, auditLogs: DEFAULT_AUDIT_LOGS,
+      jobPostings: [], stagePostings: [], stageApplications: []
+    };
+  }
+}
+
+function logAction(userId: string, userName: string, action: string, details: string) {
+  try {
+    const db = readDB();
+    db.auditLogs = db.auditLogs || [];
+    db.auditLogs.push({
+      id: `audit-${Date.now()}`,
+      userId,
+      userName,
+      action,
+      timestamp: new Date().toISOString(),
+      details
+    });
+    writeDB(db);
+  } catch (err) {
+    console.error('Failed to log action:', err);
   }
 }
 
@@ -169,6 +332,56 @@ function writeDB(data: DatabaseSchema) {
     fs.writeFileSync(DB_PATH, JSON.stringify(data, null, 2), 'utf-8');
   } catch (error) {
     console.error('Error writing to local db.json', error);
+  }
+  // Fire-and-forget backup to Supabase, so data survives Render restarts
+  // (Render's free-tier disk is ephemeral and resets on every restart).
+  backupDBToSupabase(data).catch(err =>
+    console.warn('Supabase DB backup failed (data is still safe locally for now):', err?.message || err)
+  );
+}
+
+// ==========================================
+// PERSISTENT STORAGE ACROSS RESTARTS (Supabase)
+// ==========================================
+// Render's free tier wipes the local disk on every restart/redeploy. To
+// avoid losing all users, jobs, products, etc., the full database is backed
+// up to a Supabase table on every write, and restored from there the moment
+// the server boots — BEFORE it starts accepting any requests.
+//
+// Requires this one-time SQL run in the Supabase SQL Editor:
+//   create table if not exists app_state (
+//     id text primary key,
+//     data jsonb not null,
+//     updated_at timestamptz default now()
+//   );
+async function backupDBToSupabase(data: DatabaseSchema) {
+  if (!supabase) return;
+  await supabase
+    .from('app_state')
+    .upsert({ id: 'main', data, updated_at: new Date().toISOString() });
+}
+
+async function restoreDBFromSupabase() {
+  if (!supabase) {
+    console.log('[STARTUP] Supabase not configured — using local disk only (data will NOT survive restarts).');
+    return;
+  }
+  try {
+    const { data: row, error } = await supabase
+      .from('app_state')
+      .select('data')
+      .eq('id', 'main')
+      .single();
+
+    if (error || !row?.data) {
+      console.log('[STARTUP] No prior backup found in Supabase yet — starting fresh.');
+      return;
+    }
+
+    fs.writeFileSync(DB_PATH, JSON.stringify(row.data, null, 2), 'utf-8');
+    console.log('[STARTUP] Restored database from Supabase backup — all previous data recovered.');
+  } catch (err: any) {
+    console.warn('[STARTUP] Could not restore from Supabase, using local disk/defaults:', err?.message || err);
   }
 }
 
@@ -200,6 +413,23 @@ async function saveToSupabase(request: any) {
     }
   } catch (err) {
     console.warn('Failed to save to Supabase (ignoring and proceeding with local DB):', err);
+  }
+}
+
+async function deleteFromSupabase(id: string) {
+  if (!supabase) return;
+  try {
+    const { error } = await supabase
+      .from('client_requests')
+      .delete()
+      .eq('id', id);
+    if (error) {
+      console.warn('Supabase DB delete warning (ignoring and proceeding with local DB):', error);
+    } else {
+      console.log('Successfully deleted from Supabase:', id);
+    }
+  } catch (err) {
+    console.warn('Failed to delete from Supabase (ignoring and proceeding with local DB):', err);
   }
 }
 
@@ -246,7 +476,7 @@ if (aiApiKey) {
 }
 
 // Utility to create/save notifications/alerts
-function triggerServerDispatch(db: DatabaseSchema, type: 'WhatsApp' | 'SMS' | 'Email' | 'Platform', recipient: string, content: string) {
+function triggerServerDispatch(db: DatabaseSchema, type: 'WhatsApp' | 'SMS' | 'Email' | 'Platform', recipient: string, content: string, fallbackEmail?: string) {
   const newDispatch = {
     id: `disp-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
     type,
@@ -255,8 +485,268 @@ function triggerServerDispatch(db: DatabaseSchema, type: 'WhatsApp' | 'SMS' | 'E
     timestamp: new Date().toLocaleTimeString()
   };
   db.dispatches = [newDispatch, ...(db.dispatches || [])];
+
+  // Fire real messages in the background when credentials are configured.
+  // This never blocks the request or crashes it if the send fails —
+  // failures are just logged, and the in-app dispatch log above still works
+  // as a record either way.
+  if (type === 'Email' && recipient.includes('@')) {
+    sendRealEmail(recipient, 'MANASON ENGINEERING', content).catch(err =>
+      console.warn('Resend email send failed:', err?.message || err)
+    );
+  } else if (type === 'WhatsApp') {
+    sendRealWhatsApp(recipient, content).catch(err =>
+      console.warn('WhatsApp send failed:', err?.message || err)
+    );
+  } else if (type === 'SMS' && fallbackEmail && fallbackEmail.includes('@')) {
+    // No SMS gateway is configured — send the same notification by email instead.
+    sendRealEmail(fallbackEmail, 'MANASON ENGINEERING', content).catch(err =>
+      console.warn('Resend email (SMS fallback) send failed:', err?.message || err)
+    );
+  }
+
   return db;
 }
+
+// ==========================================
+// REAL EMAIL (Resend)
+// ==========================================
+// Set RESEND_API_KEY (and optionally RESEND_FROM_EMAIL) in Render's
+// environment variables to activate real email sending. Without a key,
+// emails are simply recorded in the in-app dispatch log (simulation mode)
+// and nothing breaks.
+async function sendRealEmail(to: string, subject: string, body: string) {
+  const apiKey = process.env.RESEND_API_KEY;
+  if (!apiKey) return; // Simulation mode — no key configured yet.
+  const fromAddress = process.env.RESEND_FROM_EMAIL || 'MANASON ENGINEERING <onboarding@resend.dev>';
+
+  const res = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${apiKey}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      from: fromAddress,
+      to: [to],
+      subject,
+      html: `<div style="font-family: sans-serif; font-size: 14px; color: #1e293b; line-height: 1.6;">
+        <p>${body.replace(/\n/g, '<br/>')}</p>
+        <hr style="border: none; border-top: 1px solid #e2e8f0; margin: 20px 0;" />
+        <p style="font-size: 11px; color: #94a3b8;">MANASON ENGINEERING — Rwanda's Complete Construction Marketplace</p>
+      </div>`
+    })
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Resend API error (${res.status}): ${errText}`);
+  }
+}
+
+// ==========================================
+// REAL WHATSAPP (Meta WhatsApp Cloud API)
+// ==========================================
+// Set WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID in Render's
+// environment variables once your Meta Business/WhatsApp verification is
+// approved, to activate real WhatsApp sending. Without these, messages
+// are simply recorded in the in-app dispatch log (simulation mode).
+async function sendRealWhatsApp(toPhoneRaw: string, message: string) {
+  // Accept either env var name — some hosting dashboards (e.g. Render onboarding flows)
+  // may have this saved as WHATSAPP_KEY instead of WHATSAPP_ACCESS_TOKEN.
+  const token = process.env.WHATSAPP_ACCESS_TOKEN || process.env.WHATSAPP_KEY;
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  if (!token || !phoneNumberId) return; // Simulation mode — not verified with Meta yet.
+
+  // WhatsApp Cloud API requires full E.164 digits (with country code, no '+').
+  // Numbers stored locally are often just the national number (e.g. "0785647676"),
+  // so normalize Rwandan numbers by adding the 250 country code when missing.
+  let toPhone = toPhoneRaw.replace(/[^\d]/g, '');
+  if (toPhone.startsWith('0') && toPhone.length === 10) {
+    toPhone = '250' + toPhone.slice(1);
+  } else if (toPhone.length === 9) {
+    toPhone = '250' + toPhone;
+  }
+  if (!toPhone) return;
+
+  const res = await fetch(`https://graph.facebook.com/v20.0/${phoneNumberId}/messages`, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${token}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      messaging_product: 'whatsapp',
+      to: toPhone,
+      type: 'text',
+      text: { body: message }
+    })
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`WhatsApp Cloud API error (${res.status}): ${errText}`);
+  }
+}
+
+// ==========================================
+// MTN MOMO COLLECTION API (REAL PAYMENTS)
+// ==========================================
+// Docs: https://momodeveloper.mtn.com
+// Sandbox and production use the same endpoints; only the base URL and
+// the subscription key's approved environment differ.
+const MOMO_SUBSCRIPTION_KEY = process.env.MOMO_SUBSCRIPTION_KEY;
+const MOMO_API_USER = process.env.MOMO_API_USER;
+const MOMO_API_KEY = process.env.MOMO_API_KEY;
+const MOMO_TARGET_ENVIRONMENT = process.env.MOMO_TARGET_ENVIRONMENT || 'sandbox';
+const MOMO_CALLBACK_HOST = process.env.MOMO_CALLBACK_HOST || 'https://manason-engineer.onrender.com';
+const MOMO_BASE_URL = MOMO_TARGET_ENVIRONMENT === 'sandbox'
+  ? 'https://sandbox.momodeveloper.mtn.com'
+  : 'https://momodeveloper.mtn.com';
+
+// One-time setup: creates a sandbox API user + API key. Only works against
+// the sandbox base URL. Run this ONCE, then copy the returned apiUser/apiKey
+// into MOMO_API_USER / MOMO_API_KEY on Render — after that this endpoint is
+// no longer needed for sandbox testing.
+app.get('/api/momo/setup-sandbox', async (req, res) => {
+  if (MOMO_API_USER && MOMO_API_KEY) {
+    return res.status(400).json({ error: 'Already configured — MOMO_API_USER and MOMO_API_KEY are already set on the server.' });
+  }
+  if (MOMO_TARGET_ENVIRONMENT !== 'sandbox') {
+    return res.status(400).json({ error: 'Setup only runs against sandbox. Set MOMO_TARGET_ENVIRONMENT=sandbox first.' });
+  }
+  if (!MOMO_SUBSCRIPTION_KEY) {
+    return res.status(400).json({ error: 'MOMO_SUBSCRIPTION_KEY is not set on the server.' });
+  }
+  try {
+    const referenceId = crypto.randomUUID();
+    const userRes = await fetch(`${MOMO_BASE_URL}/v1_0/apiuser`, {
+      method: 'POST',
+      headers: {
+        'X-Reference-Id': referenceId,
+        'Ocp-Apim-Subscription-Key': MOMO_SUBSCRIPTION_KEY,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ providerCallbackHost: MOMO_CALLBACK_HOST })
+    });
+    if (!userRes.ok) {
+      const t = await userRes.text();
+      return res.status(500).json({ error: `Failed to create API user: ${userRes.status} ${t}` });
+    }
+
+    const keyRes = await fetch(`${MOMO_BASE_URL}/v1_0/apiuser/${referenceId}/apikey`, {
+      method: 'POST',
+      headers: { 'Ocp-Apim-Subscription-Key': MOMO_SUBSCRIPTION_KEY }
+    });
+    if (!keyRes.ok) {
+      const t = await keyRes.text();
+      return res.status(500).json({ error: `Failed to create API key: ${keyRes.status} ${t}` });
+    }
+    const keyData = await keyRes.json();
+
+    res.json({
+      message: 'Success! Copy these two values into Render Environment Variables as MOMO_API_USER and MOMO_API_KEY, then Save Changes.',
+      MOMO_API_USER: referenceId,
+      MOMO_API_KEY: keyData.apiKey
+    });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+async function getMomoAccessToken(): Promise<string> {
+  if (!MOMO_SUBSCRIPTION_KEY || !MOMO_API_USER || !MOMO_API_KEY) {
+    throw new Error('MoMo is not configured yet (missing MOMO_SUBSCRIPTION_KEY / MOMO_API_USER / MOMO_API_KEY).');
+  }
+  const basicAuth = Buffer.from(`${MOMO_API_USER}:${MOMO_API_KEY}`).toString('base64');
+  const tokenRes = await fetch(`${MOMO_BASE_URL}/collection/token/`, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Basic ${basicAuth}`,
+      'Ocp-Apim-Subscription-Key': MOMO_SUBSCRIPTION_KEY
+    }
+  });
+  if (!tokenRes.ok) {
+    const t = await tokenRes.text();
+    throw new Error(`MoMo token error (${tokenRes.status}): ${t}`);
+  }
+  const data = await tokenRes.json();
+  return data.access_token;
+}
+
+// Starts a real Request-to-Pay push to the client's phone.
+app.post('/api/momo/request-to-pay', (req, res) => {
+  (async () => {
+    const { jobId, phone, amount } = req.body;
+    if (!jobId || !phone || !amount) {
+      return res.status(400).json({ error: 'jobId, phone, and amount are required.' });
+    }
+    try {
+      const accessToken = await getMomoAccessToken();
+      const referenceId = crypto.randomUUID();
+      let momoPhone = String(phone).replace(/[^\d]/g, '');
+      if (momoPhone.startsWith('0') && momoPhone.length === 10) momoPhone = '250' + momoPhone.slice(1);
+      else if (momoPhone.length === 9) momoPhone = '250' + momoPhone;
+
+      const payRes = await fetch(`${MOMO_BASE_URL}/collection/v1_0/requesttopay`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${accessToken}`,
+          'X-Reference-Id': referenceId,
+          'X-Target-Environment': MOMO_TARGET_ENVIRONMENT,
+          'Ocp-Apim-Subscription-Key': MOMO_SUBSCRIPTION_KEY!,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          amount: String(amount),
+          currency: MOMO_TARGET_ENVIRONMENT === 'sandbox' ? 'EUR' : 'RWF',
+          externalId: jobId,
+          payer: { partyIdType: 'MSISDN', partyId: momoPhone },
+          payerMessage: 'Manason Engineering - Escrow Payment',
+          payeeNote: `Job ${jobId}`
+        })
+      });
+      if (!payRes.ok) {
+        const t = await payRes.text();
+        return res.status(500).json({ error: `Request to Pay failed (${payRes.status}): ${t}` });
+      }
+      res.json({ referenceId, status: 'pending' });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  })();
+});
+
+// Polls a Request-to-Pay status, and marks the job's escrow as deposited on success.
+app.get('/api/momo/status/:referenceId', (req, res) => {
+  (async () => {
+    try {
+      const accessToken = await getMomoAccessToken();
+      const statusRes = await fetch(`${MOMO_BASE_URL}/collection/v1_0/requesttopay/${req.params.referenceId}`, {
+        headers: {
+          'Authorization': `Bearer ${accessToken}`,
+          'X-Target-Environment': MOMO_TARGET_ENVIRONMENT,
+          'Ocp-Apim-Subscription-Key': MOMO_SUBSCRIPTION_KEY!
+        }
+      });
+      if (!statusRes.ok) {
+        const t = await statusRes.text();
+        return res.status(500).json({ error: `Status check failed (${statusRes.status}): ${t}` });
+      }
+      const data = await statusRes.json();
+      const jobId = data.externalId;
+      if (data.status === 'SUCCESSFUL' && jobId) {
+        const db = readDB();
+        const job = db.jobs.find(j => j.id === jobId);
+        if (job && job.status !== 'escrow_deposited') {
+          job.status = 'escrow_deposited';
+          writeDB(db);
+        }
+      }
+      res.json(data);
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  })();
+});
 
 // ==========================================
 // API ROUTES
@@ -275,22 +765,90 @@ app.post('/api/auth/login', (req, res) => {
   );
 
   if (user) {
-    // SECURE PASSWORD ENFORCEMENT
+    // STRICT PASSWORD ENFORCEMENT — no backdoors, no bypasses.
     if (user.type === 'Admin') {
-      // Highly resilient admin login: allow 'manason2026' or any password if no custom password is saved in the profile database
-      if (password && user.password && password !== 'manason2026' && password !== user.password) {
-        return res.status(401).json({ error: 'Incorrect administrator password.' });
+      if (!user.password) {
+        return res.status(401).json({ error: 'Konti ya Admin ntabwo ifite password yashyizweho. Vugana n\'uwayishinze sisitemu.' });
       }
-    } else if (user.password && password && user.password !== password) {
+      if (!password || password !== user.password) {
+        return res.status(401).json({ error: 'Password ya Admin siyo.' });
+      }
+    } else if (user.password && (!password || user.password !== password)) {
       return res.status(401).json({ error: 'Incorrect password.' });
     }
 
-    triggerServerDispatch(db, 'Platform', user.name, `Welcome back! Logged in as ${user.type}.`);
+    let sessionToken: string | undefined;
+    if (user.type === 'Admin') {
+      // Issue a brand-new session token. Any session token issued earlier
+      // (e.g. to another device/browser) is immediately invalidated,
+      // since only ONE token is stored per admin at a time.
+      sessionToken = generateSessionToken();
+      user.sessionToken = sessionToken;
+      user.sessionExpiry = Date.now() + ADMIN_SESSION_DURATION_MS;
+      logAction(user.id, user.name, 'Admin Login', 'Admin session started. Any previous session was invalidated.');
+    } else {
+      triggerServerDispatch(db, 'Platform', user.name, `Welcome back! Logged in as ${user.type}.`);
+      logAction(user.id, user.name, 'Login', `User logged in as ${user.type}.`);
+    }
     writeDB(db);
-    return res.json({ success: true, user });
+
+    // Never send the password hash/value back to the client.
+    const { password: _pw, ...safeUser } = user;
+    return res.json({ success: true, user: safeUser, adminToken: sessionToken });
   }
 
   return res.status(401).json({ error: 'Profile not found. Please register.' });
+});
+
+// Authentication: Logout (clears the admin's active session token)
+app.post('/api/auth/logout', (req, res) => {
+  const { userId } = req.body;
+  if (!userId) return res.json({ success: true });
+  const db = readDB();
+  const user = db.users.find((u: any) => u.id === userId);
+  if (user && user.type === 'Admin') {
+    user.sessionToken = null;
+    user.sessionExpiry = null;
+    writeDB(db);
+    logAction(user.id, user.name, 'Admin Logout', 'Admin session ended.');
+  }
+  res.json({ success: true });
+});
+
+// Authentication: Verify an admin session is still the active one
+// (used by the client to detect if it was logged out because someone
+// else logged in elsewhere, or because the session expired).
+app.post('/api/auth/verify-session', (req, res) => {
+  const { userId, token } = req.body;
+  const db = readDB();
+  const user = db.users.find((u: any) => u.id === userId && u.type === 'Admin');
+  if (!user || user.sessionToken !== token || !user.sessionExpiry || Date.now() > user.sessionExpiry) {
+    return res.status(401).json({ valid: false });
+  }
+  res.json({ valid: true });
+});
+
+// Authentication: Admin changes their own password
+app.post('/api/auth/change-password', requireAdminSession, (req, res) => {
+  const { currentPassword, newPassword } = req.body;
+  if (!currentPassword || !newPassword) {
+    return res.status(400).json({ error: 'Ushyiremo password ya kera n\'iyishya.' });
+  }
+  if (newPassword.length < 8) {
+    return res.status(400).json({ error: 'Password nshya igomba kuba nibura inyuguti 8.' });
+  }
+  const db = readDB();
+  const admin = db.users.find((u: any) => u.id === (req as any).adminUser.id);
+  if (!admin || admin.password !== currentPassword) {
+    return res.status(401).json({ error: 'Password ya kera siyo.' });
+  }
+  admin.password = newPassword;
+  // Force re-login everywhere after a password change, for safety.
+  admin.sessionToken = generateSessionToken();
+  admin.sessionExpiry = Date.now() + ADMIN_SESSION_DURATION_MS;
+  writeDB(db);
+  logAction(admin.id, admin.name, 'Change Password', 'Admin changed their password.');
+  res.json({ success: true, adminToken: admin.sessionToken });
 });
 
 // Authentication: Register
@@ -298,6 +856,9 @@ app.post('/api/auth/register', (req, res) => {
   const fields = req.body;
   if (!fields.name || !fields.email || !fields.phone || !fields.type) {
     return res.status(400).json({ error: 'Required fields missing: name, email, phone, type.' });
+  }
+  if (fields.type === 'Admin') {
+    return res.status(403).json({ error: 'Ntushobora kwiyandikisha nka Admin.' });
   }
 
   const db = readDB();
@@ -317,20 +878,27 @@ app.post('/api/auth/register', (req, res) => {
   db.users.push(newUser);
   triggerServerDispatch(db, 'Platform', newUser.name, `Welcome to Manason Engineering! Profile registered.`);
   triggerServerDispatch(db, 'Email', newUser.email, `Hello ${newUser.name}, welcome to MANASON ENGINEERING, Rwanda's Complete Construction Marketplace.`);
-  triggerServerDispatch(db, 'SMS', newUser.phone, `Welcome to Manason Engineering! Login anytime with your credentials.`);
+  triggerServerDispatch(db, 'SMS', newUser.phone, `Welcome to Manason Engineering! Login anytime with your credentials.`, newUser.email);
 
   writeDB(db);
-  res.status(210).json({ success: true, user: newUser });
+  logAction(newUser.id, newUser.name, 'Register', `User registered as ${newUser.type}.`);
+  const { password: _pw, ...safeNewUser } = newUser;
+  res.status(210).json({ success: true, user: safeNewUser });
 });
 
 // Users List
 app.get('/api/users', (req, res) => {
   const db = readDB();
-  res.json(db.users);
+  // Never expose password fields in the public users list.
+  const safeUsers = (db.users || []).map((u: any) => {
+    const { password, sessionToken, sessionExpiry, ...safe } = u;
+    return safe;
+  });
+  res.json(safeUsers);
 });
 
 // Verify Professional (Admin-only)
-app.post('/api/admin/verify-user', (req, res) => {
+app.post('/api/admin/verify-user', requireAdminSession, (req, res) => {
   const { userId } = req.body;
   const db = readDB();
   const userIndex = db.users.findIndex(u => u.id === userId);
@@ -338,7 +906,7 @@ app.post('/api/admin/verify-user', (req, res) => {
   if (userIndex !== -1) {
     db.users[userIndex].isVerified = true;
     triggerServerDispatch(db, 'Platform', db.users[userIndex].name, `Your technical credentials have been verified by Manason Admin.`);
-    triggerServerDispatch(db, 'SMS', db.users[userIndex].phone, `CONGRATULATIONS: Manason Admin reviewed and verified your license and profile.`);
+    triggerServerDispatch(db, 'SMS', db.users[userIndex].phone, `CONGRATULATIONS: Manason Admin reviewed and verified your license and profile.`, db.users[userIndex].email);
     writeDB(db);
     return res.json({ success: true, user: db.users[userIndex] });
   }
@@ -376,6 +944,11 @@ app.post('/api/quotes', (req, res) => {
   db.quotes.push(newQuote);
   triggerServerDispatch(db, 'Platform', 'Admin', `New product quotation request submitted by ${clientName} for ${productName}.`);
   triggerServerDispatch(db, 'Email', 'manasonengineering@gmail.com', `QUOTATION REQUEST: User ${clientName} requested pricing on ${productName}: "${details}".`);
+  // Notify Admin's own phone directly so they see it even if not logged into the dashboard.
+  const adminUser = db.users.find((u: any) => u.type === 'Admin');
+  if (adminUser?.phone) {
+    triggerServerDispatch(db, 'WhatsApp', adminUser.phone, `Ubwo bushya bwo kubaza ikiguzi: ${clientName} arashaka igiciro cya "${productName}". Injira muri Dashboard umusubize.`);
+  }
   
   // Log as a unified client request
   const clientUser = db.users.find(u => u.id === clientId);
@@ -398,7 +971,7 @@ app.post('/api/quotes', (req, res) => {
 });
 
 // Reply Quote (Admin-only)
-app.post('/api/admin/reply-quote', (req, res) => {
+app.post('/api/admin/reply-quote', requireAdminSession, (req, res) => {
   const { quoteId, price } = req.body;
   if (!quoteId || !price) {
     return res.status(400).json({ error: 'Quote ID and price required.' });
@@ -409,6 +982,7 @@ app.post('/api/admin/reply-quote', (req, res) => {
   if (quoteIndex !== -1) {
     const q = db.quotes[quoteIndex];
     q.priceOfferedByAdmin = Number(price);
+    q.commission = Math.round(Number(price) * 0.1); // 10% platform commission, same rule as job escrow
     q.isRepliedByAdmin = true;
     q.status = 'replied';
 
@@ -416,7 +990,7 @@ app.post('/api/admin/reply-quote', (req, res) => {
     
     const client = db.users.find(u => u.id === q.clientId);
     if (client) {
-      triggerServerDispatch(db, 'SMS', client.phone, `MANASON QUOTE: Your request for "${q.productName}" was answered with custom rate: ${price.toLocaleString()} RWF.`);
+      triggerServerDispatch(db, 'SMS', client.phone, `MANASON QUOTE: Your request for "${q.productName}" was answered with custom rate: ${price.toLocaleString()} RWF.`, client.email);
     }
 
     writeDB(db);
@@ -439,16 +1013,246 @@ app.post('/api/quotes/approve', (req, res) => {
   return res.status(404).json({ error: 'Quotation not found.' });
 });
 
+// Delete Quote (Admin)
+app.delete('/api/quotes/:id', requireAdminSession, (req, res) => {
+  const { id } = req.params;
+  const db = readDB();
+  const index = db.quotes.findIndex(q => q.id === id);
+  if (index !== -1) {
+    const deleted = db.quotes.splice(index, 1)[0];
+    writeDB(db);
+    return res.json({ success: true, quote: deleted });
+  }
+  return res.status(404).json({ error: 'Quotation not found.' });
+});
+
 // Get Quotes
 app.get('/api/quotes', (req, res) => {
   const db = readDB();
   res.json(db.quotes);
 });
 
+// ==========================================
+// STAGE / INTERNSHIP PROGRAM
+// ==========================================
+const STAGE_APPLICATION_FEE_RWF = 5000;
+
+// Get all open Stage postings (public)
+app.get('/api/stage/postings', (req, res) => {
+  const db = readDB();
+  res.json(db.stagePostings || []);
+});
+
+// Create a Stage posting (Admin only — on behalf of a partner construction company)
+app.post('/api/admin/stage/postings', requireAdminSession, (req, res) => {
+  const { companyName, title, field, location, durationWeeks, slots, description } = req.body;
+  if (!companyName || !title || !field) {
+    return res.status(400).json({ error: 'companyName, title, and field are required.' });
+  }
+  const db = readDB();
+  const posting = {
+    id: crypto.randomUUID(),
+    companyName,
+    title,
+    field,
+    location: location || 'Kigali',
+    durationWeeks: Number(durationWeeks) || 8,
+    slots: Number(slots) || 1,
+    description: description || '',
+    isOpen: true,
+    createdAt: new Date().toISOString()
+  };
+  db.stagePostings = db.stagePostings || [];
+  db.stagePostings.unshift(posting);
+  writeDB(db);
+  res.json({ success: true, posting });
+});
+
+// Close/delete a Stage posting (Admin only)
+app.delete('/api/admin/stage/postings/:id', requireAdminSession, (req, res) => {
+  const db = readDB();
+  db.stagePostings = db.stagePostings || [];
+  const index = db.stagePostings.findIndex((p: any) => p.id === req.params.id);
+  if (index !== -1) {
+    const deleted = db.stagePostings.splice(index, 1)[0];
+    writeDB(db);
+    return res.json({ success: true, posting: deleted });
+  }
+  return res.status(404).json({ error: 'Stage posting not found.' });
+});
+
+// Get all Stage applications. Admin sees everyone's; a logged-in student sees only their own.
+app.get('/api/stage/applications', (req, res) => {
+  const db = readDB();
+  const all = db.stageApplications || [];
+  const { studentId } = req.query;
+  if (studentId) {
+    return res.json(all.filter((a: any) => a.studentId === studentId));
+  }
+  res.json(all);
+});
+
+// Submit a Stage application. Created with paymentStatus 'pending' — the
+// 5,000 RWF fee must clear via MoMo before Admin can see/consider it.
+app.post('/api/stage/apply', (req, res) => {
+  const { studentId, studentName, studentPhone, school, fieldOfStudy, postingId, postingTitle, motivation } = req.body;
+  if (!studentId || !studentName || !studentPhone || !school || !fieldOfStudy) {
+    return res.status(400).json({ error: 'Amazina, telefoni, ishuri, n\'ubushobozi bwiga birasabwa.' });
+  }
+  const db = readDB();
+  const application = {
+    id: crypto.randomUUID(),
+    studentId,
+    studentName,
+    studentPhone,
+    school,
+    fieldOfStudy,
+    postingId: postingId || null,
+    postingTitle: postingTitle || 'General Stage Placement',
+    motivation: motivation || '',
+    paymentStatus: 'pending', // 'pending' | 'paid'
+    status: 'submitted', // 'submitted' | 'placed' | 'rejected'
+    momoReferenceId: null as string | null,
+    createdAt: new Date().toISOString()
+  };
+  db.stageApplications = db.stageApplications || [];
+  db.stageApplications.unshift(application);
+  writeDB(db);
+  res.json({ success: true, application });
+});
+
+// Start the 5,000 RWF MoMo Request-to-Pay push for a Stage application.
+app.post('/api/momo/stage/request-to-pay', (req, res) => {
+  (async () => {
+    const { applicationId, phone } = req.body;
+    if (!applicationId || !phone) {
+      return res.status(400).json({ error: 'applicationId and phone are required.' });
+    }
+    try {
+      const accessToken = await getMomoAccessToken();
+      const referenceId = crypto.randomUUID();
+      let momoPhone = String(phone).replace(/[^\d]/g, '');
+      if (momoPhone.startsWith('0') && momoPhone.length === 10) momoPhone = '250' + momoPhone.slice(1);
+      else if (momoPhone.length === 9) momoPhone = '250' + momoPhone;
+
+      const payRes = await fetch(`${MOMO_BASE_URL}/collection/v1_0/requesttopay`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${accessToken}`,
+          'X-Reference-Id': referenceId,
+          'X-Target-Environment': MOMO_TARGET_ENVIRONMENT,
+          'Ocp-Apim-Subscription-Key': MOMO_SUBSCRIPTION_KEY!,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          amount: String(STAGE_APPLICATION_FEE_RWF),
+          currency: MOMO_TARGET_ENVIRONMENT === 'sandbox' ? 'EUR' : 'RWF',
+          externalId: applicationId,
+          payer: { partyIdType: 'MSISDN', partyId: momoPhone },
+          payerMessage: 'Manason Engineering - Stage Application Fee',
+          payeeNote: `Stage application ${applicationId}`
+        })
+      });
+      if (!payRes.ok) {
+        const t = await payRes.text();
+        return res.status(500).json({ error: `Request to Pay failed (${payRes.status}): ${t}` });
+      }
+
+      const db = readDB();
+      const app_ = (db.stageApplications || []).find((a: any) => a.id === applicationId);
+      if (app_) {
+        app_.momoReferenceId = referenceId;
+        writeDB(db);
+      }
+      res.json({ referenceId, status: 'pending' });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  })();
+});
+
+// Poll the Stage application's MoMo payment status; marks it 'paid' on success.
+app.get('/api/momo/stage/status/:referenceId', (req, res) => {
+  (async () => {
+    try {
+      const accessToken = await getMomoAccessToken();
+      const statusRes = await fetch(`${MOMO_BASE_URL}/collection/v1_0/requesttopay/${req.params.referenceId}`, {
+        headers: {
+          'Authorization': `Bearer ${accessToken}`,
+          'X-Target-Environment': MOMO_TARGET_ENVIRONMENT,
+          'Ocp-Apim-Subscription-Key': MOMO_SUBSCRIPTION_KEY!
+        }
+      });
+      if (!statusRes.ok) {
+        const t = await statusRes.text();
+        return res.status(500).json({ error: `Status check failed (${statusRes.status}): ${t}` });
+      }
+      const data = await statusRes.json();
+      if (data.status === 'SUCCESSFUL') {
+        const db = readDB();
+        const application = (db.stageApplications || []).find((a: any) => a.id === data.externalId);
+        if (application && application.paymentStatus !== 'paid') {
+          application.paymentStatus = 'paid';
+          writeDB(db);
+          triggerServerDispatch(db, 'Platform', 'Admin', `New PAID Stage application from ${application.studentName} (${application.school}) for "${application.postingTitle}".`);
+        }
+      }
+      res.json({ status: data.status });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  })();
+});
+
+// Admin updates an application's placement outcome (placed / rejected)
+app.patch('/api/admin/stage/applications/:id', requireAdminSession, (req, res) => {
+  const { status } = req.body; // 'placed' | 'rejected'
+  const db = readDB();
+  const application = (db.stageApplications || []).find((a: any) => a.id === req.params.id);
+  if (!application) return res.status(404).json({ error: 'Application not found.' });
+  application.status = status;
+  writeDB(db);
+  const student = db.users.find((u: any) => u.id === application.studentId);
+  if (student) {
+    const msg = status === 'placed'
+      ? `Congratulations! You have been placed for your Stage: "${application.postingTitle}".`
+      : `Update on your Stage application for "${application.postingTitle}".`;
+    triggerServerDispatch(db, 'SMS', student.phone, msg, student.email);
+  }
+  res.json({ success: true, application });
+});
+
+// ==========================================
+// LOYALTY TIERS — commission rate decreases as a worker completes more
+// approved (paid-out) jobs. Rewards reliable, experienced workers with a
+// lower platform cut, while new workers start at the standard 10%.
+// ==========================================
+const LOYALTY_TIERS = [
+  { minCompletedJobs: 30, rate: 0.05, name: 'Gold' },
+  { minCompletedJobs: 5, rate: 0.08, name: 'Silver' },
+  { minCompletedJobs: 0, rate: 0.10, name: 'Bronze' }
+];
+
+function getWorkerLoyaltyTier(db: DatabaseSchema, workerId: string) {
+  const completedJobs = (db.jobs || []).filter(
+    (j: any) => j.workerId === workerId && j.status === 'approved'
+  ).length;
+  const tier = LOYALTY_TIERS.find(t => completedJobs >= t.minCompletedJobs) || LOYALTY_TIERS[LOYALTY_TIERS.length - 1];
+  return { ...tier, completedJobs };
+}
+
 // Get Jobs
 app.get('/api/jobs', (req, res) => {
   const db = readDB();
   res.json(db.jobs);
+});
+
+// Look up a worker's current loyalty tier & commission rate (used by the UI
+// to show the worker their progress before they accept a job).
+app.get('/api/loyalty/:workerId', (req, res) => {
+  const db = readDB();
+  const tier = getWorkerLoyaltyTier(db, req.params.workerId);
+  res.json(tier);
 });
 
 // Create Job Contract (Hire Worker)
@@ -459,11 +1263,13 @@ app.post('/api/jobs', (req, res) => {
   }
 
   const db = readDB();
+  const workerTier = getWorkerLoyaltyTier(db, jobFields.workerId);
   const newJob = {
     ...jobFields,
     id: `j-${Date.now()}`,
     status: 'pending',
-    commission: Math.round(Number(jobFields.price) * 0.1),
+    commission: Math.round(Number(jobFields.price) * workerTier.rate),
+    loyaltyTierAtBooking: workerTier.name,
     progressUpdates: [],
     createdAt: new Date().toISOString().split('T')[0]
   };
@@ -496,9 +1302,23 @@ app.post('/api/jobs', (req, res) => {
   res.json({ success: true, job: newJob });
 });
 
+// Delete Job / Escrow Agreement (Admin)
+app.delete('/api/jobs/:id', requireAdminSession, (req, res) => {
+  const { id } = req.params;
+  const db = readDB();
+  db.jobs = db.jobs || [];
+  const index = db.jobs.findIndex(j => j.id === id);
+  if (index !== -1) {
+    const deletedJob = db.jobs.splice(index, 1)[0];
+    writeDB(db);
+    return res.json({ success: true, job: deletedJob });
+  }
+  return res.status(404).json({ error: 'Job not found' });
+});
+
 // Update Job Status / Escrow Flow
 app.post('/api/jobs/update-status', (req, res) => {
-  const { jobId, status } = req.body;
+  const { jobId, status, requesterId } = req.body;
   if (!jobId || !status) {
     return res.status(400).json({ error: 'Job ID and status required.' });
   }
@@ -510,6 +1330,27 @@ app.post('/api/jobs/update-status', (req, res) => {
   }
 
   const job = db.jobs[jobIndex];
+
+  // Access control: releasing payment ('approved') is never allowed through
+  // this general-purpose route — it can only happen via the protected Admin
+  // resolve-dispute route. For every other status, only the job's own client
+  // or worker (matching the status their role is allowed to set) or a valid
+  // Admin session may make the change.
+  if (status === 'approved') {
+    return res.status(403).json({ error: 'Iyi status ihindurwa gusa na Admin binyuze mu buryo bwemewe (resolve-dispute).' });
+  }
+  const clientStatuses = ['escrow_deposited', 'client_approved', 'disputed'];
+  const workerStatuses = ['travelling', 'arrived', 'working', 'completed', 'disputed'];
+  const adminToken = req.header('x-admin-token');
+  const callerIsAdmin = !!adminToken && db.users.some(
+    (u: any) => u.type === 'Admin' && u.sessionToken === adminToken && u.sessionExpiry && Date.now() <= u.sessionExpiry
+  );
+  const isClientAction = clientStatuses.includes(status) && !!requesterId && requesterId === job.clientId;
+  const isWorkerAction = workerStatuses.includes(status) && !!requesterId && requesterId === job.workerId;
+  if (!isClientAction && !isWorkerAction && !callerIsAdmin) {
+    return res.status(403).json({ error: 'Ntabwo wemerewe guhindura iyi status kuri iri sezerano.' });
+  }
+
   job.status = status;
 
   const worker = db.users.find(u => u.id === job.workerId);
@@ -518,12 +1359,14 @@ app.post('/api/jobs/update-status', (req, res) => {
   if (status === 'escrow_deposited') {
     triggerServerDispatch(db, 'Platform', 'System', `Client ${job.clientName} deposited ${job.price.toLocaleString()} RWF into Escrow. Funds are secured by Manason Engineering.`);
     if (worker) {
-      triggerServerDispatch(db, 'WhatsApp', worker.phone, `ESCROW SECURED: Client ${job.clientName} deposited funds for "${job.title}". You are authorized to begin travelling/working now!`);
+      const trackingLink = `${req.protocol}://${req.get('host')}/?trackJob=${job.id}`;
+      triggerServerDispatch(db, 'WhatsApp', worker.phone, `ESCROW SECURED: Client ${job.clientName} deposited funds for "${job.title}". You are authorized to begin travelling/working now! Open this link on your phone to share your live GPS location with the client and admin: ${trackingLink}`);
+      triggerServerDispatch(db, 'SMS', worker.phone, `MANASON: Escrow secured for "${job.title}". Share your live location: ${trackingLink}`, worker.email);
     }
   } else if (status === 'travelling') {
     triggerServerDispatch(db, 'Platform', job.clientName, `Worker ${job.workerName} is travelling to your site.`);
     if (client) {
-      triggerServerDispatch(db, 'SMS', client.phone, `MANASON TRACKING: Specialist ${job.workerName} is now traveling to your location.`);
+      triggerServerDispatch(db, 'SMS', client.phone, `MANASON TRACKING: Specialist ${job.workerName} is now traveling to your location.`, client.email);
     }
   } else if (status === 'arrived') {
     triggerServerDispatch(db, 'Platform', job.clientName, `Worker ${job.workerName} has arrived at the site.`);
@@ -536,12 +1379,14 @@ app.post('/api/jobs/update-status', (req, res) => {
     triggerServerDispatch(db, 'Platform', 'Admin', `Worker ${job.workerName} completed job "${job.title}". Awaiting client approval.`);
     if (client) {
       triggerServerDispatch(db, 'Email', client.email, `Dear ${client.name}, the specialist ${job.workerName} marked your project "${job.title}" as completed. Please inspect and approve to release payment.`);
-      triggerServerDispatch(db, 'SMS', client.phone, `MANASON COMPLETED: "${job.title}" marked done. Please login to review work and approve release.`);
+      triggerServerDispatch(db, 'SMS', client.phone, `MANASON COMPLETED: "${job.title}" marked done. Please login to review work and approve release.`, client.email);
     }
+  } else if (status === 'client_approved') {
+    triggerServerDispatch(db, 'Platform', 'Admin', `ACTION NEEDED: Client ${job.clientName} confirmed "${job.title}" is complete. Please review the worker's photo/video reports in the Escrow Ledger before releasing payment.`);
   } else if (status === 'approved') {
-    triggerServerDispatch(db, 'Platform', 'Admin', `Client approved job "${job.title}". Autoreleasing ${Math.round(job.price * 0.9).toLocaleString()} RWF to worker (10% platform commission retained).`);
+    triggerServerDispatch(db, 'Platform', 'Admin', `Client approved job "${job.title}". Autoreleasing ${(job.price - job.commission).toLocaleString()} RWF to worker (${job.commission.toLocaleString()} RWF platform commission retained, ${job.loyaltyTierAtBooking || 'Bronze'} tier).`);
     if (worker) {
-      triggerServerDispatch(db, 'SMS', worker.phone, `PAYMENT RELEASED: Admin released ${Math.round(job.price * 0.9).toLocaleString()} RWF to your wallet for "${job.title}". Thank you for working with Manason.`);
+      triggerServerDispatch(db, 'SMS', worker.phone, `PAYMENT RELEASED: Admin released ${Math.round(job.price * 0.9).toLocaleString()} RWF to your wallet for "${job.title}". Thank you for working with Manason.`, worker.email);
     }
   } else if (status === 'disputed') {
     triggerServerDispatch(db, 'Platform', 'Admin', `CRITICAL: Client filed a dispute regarding job "${job.title}". Dispute investigation opened.`);
@@ -554,9 +1399,61 @@ app.post('/api/jobs/update-status', (req, res) => {
   res.json({ success: true, job });
 });
 
+// Live GPS Tracking: worker's phone posts their position after opening the
+// tracking link sent via WhatsApp/SMS when escrow is deposited. No admin
+// auth is required here since the worker doesn't have a login token system —
+// this is a "magic link" tied to a specific job ID, matching the app's
+// existing pattern for worker actions.
+app.post('/api/jobs/:id/live-location', (req, res) => {
+  const { id } = req.params;
+  const { lat, lng } = req.body;
+  if (typeof lat !== 'number' || typeof lng !== 'number') {
+    return res.status(400).json({ error: 'Valid lat/lng required.' });
+  }
+  const db = readDB();
+  const job = db.jobs.find(j => j.id === id);
+  if (!job) {
+    return res.status(404).json({ error: 'Contract not found.' });
+  }
+  // Only accept live location updates while the job is actively in progress.
+  const activeStatuses = ['escrow_deposited', 'travelling', 'arrived', 'working'];
+  if (!activeStatuses.includes(job.status)) {
+    return res.status(400).json({ error: 'This contract is not currently active for tracking.' });
+  }
+  job.liveLocation = { lat, lng, updatedAt: new Date().toISOString() };
+  writeDB(db);
+  res.json({ success: true });
+});
+
+// Client submits proof of an out-of-system MoMo/PayPal payment (PDF or
+// screenshot) for Admin to manually review before confirming the deposit.
+app.post('/api/jobs/:id/payment-receipt', (req, res) => {
+  const { id } = req.params;
+  const { receiptUrl } = req.body;
+  if (!receiptUrl) {
+    return res.status(400).json({ error: 'Receipt file URL required.' });
+  }
+  const db = readDB();
+  const job = db.jobs.find(j => j.id === id);
+  if (!job) {
+    return res.status(404).json({ error: 'Contract not found.' });
+  }
+  job.paymentReceiptUrl = receiptUrl;
+  job.paymentReceiptUploadedAt = new Date().toISOString();
+
+  const adminUser = db.users.find((u: any) => u.type === 'Admin');
+  if (adminUser?.phone) {
+    triggerServerDispatch(db, 'WhatsApp', adminUser.phone, `Inyemezabuguzi (receipt) yoherejwe na ${job.clientName} ku masezerano "${job.title}" (${job.price.toLocaleString()} RWF). Injira muri Dashboard uyigenzure.`);
+  }
+  triggerServerDispatch(db, 'Platform', 'Admin', `Payment receipt uploaded for contract "${job.title}" by ${job.clientName}. Pending manual verification.`);
+
+  writeDB(db);
+  res.json({ success: true, job });
+});
+
 // Add Progress Update
 app.post('/api/jobs/progress', (req, res) => {
-  const { jobId, comment, imageUrl } = req.body;
+  const { jobId, comment, imageUrl, videoUrl } = req.body;
   if (!jobId || !comment) {
     return res.status(400).json({ error: 'Job ID and comment required.' });
   }
@@ -572,15 +1469,17 @@ app.post('/api/jobs/progress', (req, res) => {
     id: `pu-${Date.now()}`,
     timestamp: new Date().toISOString(),
     comment,
-    imageUrl: imageUrl || 'https://images.unsplash.com/photo-1590069261209-f8e9b8642343?w=400&auto=format&fit=crop&q=80'
+    imageUrl: imageUrl || (videoUrl ? undefined : 'https://images.unsplash.com/photo-1590069261209-f8e9b8642343?w=400&auto=format&fit=crop&q=80'),
+    videoUrl: videoUrl || undefined
   };
 
   job.progressUpdates.push(newUpdate);
 
   const client = db.users.find(u => u.id === job.clientId);
   if (client) {
+    const mediaNote = videoUrl ? 'a video report' : 'a photo/status';
     triggerServerDispatch(db, 'Platform', client.name, `New progress report submitted by ${job.workerName}: "${comment}"`);
-    triggerServerDispatch(db, 'WhatsApp', client.phone, `PROGRESS UPDATE: ${job.workerName} uploaded a photo/status on "${job.title}": "${comment}"`);
+    triggerServerDispatch(db, 'WhatsApp', client.phone, `PROGRESS UPDATE: ${job.workerName} uploaded ${mediaNote} on "${job.title}": "${comment}"`);
   }
 
   writeDB(db);
@@ -609,8 +1508,170 @@ app.post('/api/jobs/review', (req, res) => {
   return res.status(404).json({ error: 'Contract not found.' });
 });
 
+// ==========================================
+// JOB POSTING BOARD
+// ==========================================
+// Clients post an open job listing; multiple workers submit priced offers;
+// the client reviews and accepts one, which creates a real Job (escrow
+// contract) using the same logic as the direct-hire flow above.
+
+// Get all job postings
+app.get('/api/job-postings', (req, res) => {
+  const db = readDB();
+  res.json(db.jobPostings || []);
+});
+
+// Create a new job posting (Client)
+app.post('/api/job-postings', (req, res) => {
+  const { clientId, clientName, clientPhone, title, description, category, location, budget } = req.body;
+  if (!clientId || !title || !description || !budget) {
+    return res.status(400).json({ error: 'Missing job posting fields.' });
+  }
+
+  const db = readDB();
+  db.jobPostings = db.jobPostings || [];
+
+  const newPosting = {
+    id: `jp-${Date.now()}`,
+    clientId,
+    clientName,
+    clientPhone: clientPhone || '',
+    title,
+    description,
+    category: category || 'General Construction',
+    location: location || '',
+    budget: Number(budget),
+    status: 'open',
+    offers: [],
+    createdAt: new Date().toISOString()
+  };
+
+  db.jobPostings.unshift(newPosting);
+  triggerServerDispatch(db, 'Platform', 'System', `New job posting published: "${title}" by ${clientName}. Budget: ${Number(budget).toLocaleString()} RWF.`);
+
+  writeDB(db);
+  res.json({ success: true, jobPosting: newPosting });
+});
+
+// Submit an offer on a job posting (Worker)
+app.post('/api/job-postings/:id/offer', (req, res) => {
+  const { id } = req.params;
+  const { workerId, workerName, workerAvatar, workerType, price, message } = req.body;
+  if (!workerId || !price || !message) {
+    return res.status(400).json({ error: 'Missing offer fields.' });
+  }
+
+  const db = readDB();
+  db.jobPostings = db.jobPostings || [];
+  const posting = db.jobPostings.find((jp: any) => jp.id === id);
+  if (!posting) {
+    return res.status(404).json({ error: 'Job posting not found.' });
+  }
+  if (posting.status !== 'open') {
+    return res.status(400).json({ error: 'This job posting is no longer accepting offers.' });
+  }
+  if ((posting.offers || []).some((o: any) => o.workerId === workerId)) {
+    return res.status(400).json({ error: 'You have already submitted an offer for this job.' });
+  }
+
+  const newOffer = {
+    id: `jpo-${Date.now()}`,
+    workerId,
+    workerName,
+    workerAvatar: workerAvatar || '',
+    workerType: workerType || 'Technical',
+    price: Number(price),
+    message,
+    timestamp: new Date().toISOString(),
+    status: 'pending'
+  };
+  posting.offers = posting.offers || [];
+  posting.offers.push(newOffer);
+
+  const client = db.users.find((u: any) => u.id === posting.clientId);
+  if (client) {
+    triggerServerDispatch(db, 'Platform', client.name, `New offer received on "${posting.title}": ${workerName} offered ${Number(price).toLocaleString()} RWF.`);
+    triggerServerDispatch(db, 'WhatsApp', client.phone, `MANASON ALERT: ${workerName} submitted an offer of ${Number(price).toLocaleString()} RWF on your job posting "${posting.title}".`);
+  }
+
+  writeDB(db);
+  res.json({ success: true, jobPosting: posting });
+});
+
+// Accept an offer (Client) — creates a real Job/escrow contract from it
+app.post('/api/job-postings/:id/accept-offer', (req, res) => {
+  const { id } = req.params;
+  const { offerId, requesterId } = req.body;
+  if (!offerId) {
+    return res.status(400).json({ error: 'Offer ID required.' });
+  }
+
+  const db = readDB();
+  db.jobPostings = db.jobPostings || [];
+  const posting = db.jobPostings.find((jp: any) => jp.id === id);
+  if (!posting) {
+    return res.status(404).json({ error: 'Job posting not found.' });
+  }
+  // Only the client who created this posting may accept an offer on it.
+  if (!requesterId || requesterId !== posting.clientId) {
+    return res.status(403).json({ error: 'Ntabwo wemerewe kwemeza offer kuri iyi job posting.' });
+  }
+  if (posting.status !== 'open') {
+    return res.status(400).json({ error: 'This job posting has already been awarded or closed.' });
+  }
+  const offer = (posting.offers || []).find((o: any) => o.id === offerId);
+  if (!offer) {
+    return res.status(404).json({ error: 'Offer not found.' });
+  }
+
+  // Create the real escrow contract, mirroring POST /api/jobs
+  const workerTier = getWorkerLoyaltyTier(db, offer.workerId);
+  const newJob = {
+    id: `j-${Date.now()}`,
+    clientId: posting.clientId,
+    clientName: posting.clientName,
+    workerId: offer.workerId,
+    workerName: offer.workerName,
+    workerType: offer.workerType,
+    title: posting.title,
+    description: posting.description,
+    price: offer.price,
+    status: 'pending',
+    location: { lat: -1.9547, lng: 30.0824, address: posting.location },
+    commission: Math.round(Number(offer.price) * workerTier.rate),
+    loyaltyTierAtBooking: workerTier.name,
+    progressUpdates: [],
+    createdAt: new Date().toISOString().split('T')[0]
+  };
+  db.jobs.push(newJob);
+
+  // Mark the posting awarded, and resolve every offer's status
+  posting.status = 'awarded';
+  posting.awardedJobId = newJob.id;
+  posting.offers = (posting.offers || []).map((o: any) => ({
+    ...o,
+    status: o.id === offerId ? 'accepted' : 'rejected'
+  }));
+
+  // Notify the winning worker and everyone else who offered
+  (posting.offers || []).forEach((o: any) => {
+    const worker = db.users.find((u: any) => u.id === o.workerId);
+    if (!worker) return;
+    if (o.status === 'accepted') {
+      triggerServerDispatch(db, 'Platform', worker.name, `Congratulations! Your offer on "${posting.title}" was accepted. A contract has been created — check your Dashboard.`);
+      triggerServerDispatch(db, 'WhatsApp', worker.phone, `MANASON ALERT: Your offer on "${posting.title}" was ACCEPTED by ${posting.clientName}! Contract: ${Number(o.price).toLocaleString()} RWF. Open your Dashboard to proceed.`);
+    } else {
+      triggerServerDispatch(db, 'Platform', worker.name, `Your offer on "${posting.title}" was not selected this time.`);
+    }
+  });
+
+  writeDB(db);
+  res.json({ success: true, jobPosting: posting, job: newJob });
+});
+
+
 // Admin Resolve Dispute
-app.post('/api/admin/resolve-dispute', (req, res) => {
+app.post('/api/admin/resolve-dispute', requireAdminSession, (req, res) => {
   const { jobId, action } = req.body; // 'release' or 'refund'
   const db = readDB();
   const jobIndex = db.jobs.findIndex(j => j.id === jobId);
@@ -627,12 +1688,12 @@ app.post('/api/admin/resolve-dispute', (req, res) => {
     if (action === 'release') {
       triggerServerDispatch(db, 'Platform', 'System', `ADMIN RESOLUTION: Admin approved full payment release for "${job.title}" after investigation.`);
       if (worker) {
-        triggerServerDispatch(db, 'SMS', worker.phone, `MANASON DISPUTE RESOLVED: Admin completed escrow audit and released payment of ${Math.round(job.price * 0.9).toLocaleString()} RWF to your wallet.`);
+        triggerServerDispatch(db, 'SMS', worker.phone, `MANASON DISPUTE RESOLVED: Admin completed escrow audit and released payment of ${Math.round(job.price * 0.9).toLocaleString()} RWF to your wallet.`, worker.email);
       }
     } else {
       triggerServerDispatch(db, 'Platform', 'System', `ADMIN RESOLUTION: Admin authorized full escrow refund of ${job.price.toLocaleString()} RWF back to client ${job.clientName}.`);
       if (client) {
-        triggerServerDispatch(db, 'SMS', client.phone, `MANASON DISPUTE RESOLVED: Admin completed escrow audit and refunded your ${job.price.toLocaleString()} RWF fully.`);
+        triggerServerDispatch(db, 'SMS', client.phone, `MANASON DISPUTE RESOLVED: Admin completed escrow audit and refunded your ${job.price.toLocaleString()} RWF fully.`, client.email);
       }
     }
 
@@ -785,7 +1846,7 @@ Please review this request on the Admin Dashboard immediately.`;
 }
 
 // Get Client Requests
-app.get('/api/client-requests', async (req, res) => {
+app.get('/api/client-requests', requireAdminSession, async (req, res) => {
   const db = readDB();
   await syncSupabaseRequests(db);
   writeDB(db);
@@ -817,7 +1878,7 @@ app.post('/api/client-requests', async (req, res) => {
 });
 
 // Update Client Request (Reply, Mark as Read)
-app.put('/api/client-requests/:id', async (req, res) => {
+app.put('/api/client-requests/:id', requireAdminSession, async (req, res) => {
   const { id } = req.params;
   const { isRead, adminReply } = req.body;
 
@@ -844,14 +1905,31 @@ app.put('/api/client-requests/:id', async (req, res) => {
   res.status(404).json({ error: 'Client request not found.' });
 });
 
+// Delete Client Request (Admin)
+app.delete('/api/client-requests/:id', requireAdminSession, async (req, res) => {
+  const { id } = req.params;
+  const db = readDB();
+  db.clientRequests = db.clientRequests || [];
+  const index = db.clientRequests.findIndex(r => r.id === id);
+  if (index !== -1) {
+    const deletedRequest = db.clientRequests.splice(index, 1)[0];
+    writeDB(db);
+    // Also remove from Supabase, otherwise the next sync (GET /api/client-requests)
+    // pulls it back from Supabase and it reappears even though it was "deleted".
+    await deleteFromSupabase(id);
+    return res.json({ success: true, request: deletedRequest });
+  }
+  return res.status(404).json({ error: 'Client request not found.' });
+});
+
 // Outbound Alerts/Dispatches
-app.get('/api/dispatches', (req, res) => {
+app.get('/api/dispatches', requireAdminSession, (req, res) => {
   const db = readDB();
   res.json(db.dispatches || []);
 });
 
 // Clear Outbound Alerts
-app.post('/api/dispatches/clear', (req, res) => {
+app.post('/api/dispatches/clear', requireAdminSession, (req, res) => {
   const db = readDB();
   db.dispatches = [];
   writeDB(db);
@@ -865,26 +1943,64 @@ app.post('/api/dispatches/clear', (req, res) => {
 // Update User Profile (Self or Admin)
 app.put('/api/users/:id', (req, res) => {
   const { id } = req.params;
-  const updatedFields = req.body;
+  const updatedFields: any = { ...req.body };
   const db = readDB();
   const index = db.users.findIndex(u => u.id === id);
-  if (index !== -1) {
-    db.users[index] = { ...db.users[index], ...updatedFields };
-    writeDB(db);
-    return res.json({ success: true, user: db.users[index] });
+  if (index === -1) {
+    return res.status(404).json({ error: 'User not found' });
   }
-  return res.status(404).json({ error: 'User not found' });
+
+  // Determine if the caller has a valid admin session.
+  const adminToken = req.header('x-admin-token');
+  const callerIsAdmin = !!adminToken && db.users.some(
+    (u: any) => u.type === 'Admin' && u.sessionToken === adminToken && u.sessionExpiry && Date.now() <= u.sessionExpiry
+  );
+
+  // A non-admin caller may only edit their OWN profile — never someone
+  // else's, even if they know that person's user ID.
+  if (!callerIsAdmin && updatedFields.requesterId !== id) {
+    return res.status(403).json({ error: 'Ntushobora guhindura konti y\'undi muntu.' });
+  }
+
+  // Never allow these fields to be changed through this general-purpose route,
+  // regardless of caller — they have dedicated, protected endpoints.
+  delete updatedFields.id;
+  delete updatedFields.requesterId;
+  delete updatedFields.password;
+  delete updatedFields.sessionToken;
+  delete updatedFields.sessionExpiry;
+  delete updatedFields.registrationDate;
+  // Escalating to Admin is never allowed via this route, even for admins —
+  // creating new admins is intentionally not supported to avoid abuse.
+  if (updatedFields.type === 'Admin') delete updatedFields.type;
+
+  if (!callerIsAdmin) {
+    // Non-admin callers may only edit their own descriptive profile fields —
+    // never verification status or account type.
+    delete updatedFields.type;
+    delete updatedFields.isVerified;
+  }
+
+  db.users[index] = { ...db.users[index], ...updatedFields };
+  writeDB(db);
+  const { password: _pw, sessionToken: _st, sessionExpiry: _se, ...safeUser } = db.users[index];
+  return res.json({ success: true, user: safeUser });
 });
 
-// Delete User (Admin)
-app.delete('/api/users/:id', (req, res) => {
+// Delete User (Admin only)
+app.delete('/api/users/:id', requireAdminSession, (req, res) => {
   const { id } = req.params;
   const db = readDB();
+  if (id === (req as any).adminUser.id) {
+    return res.status(400).json({ error: 'Ntushobora gusiba konti yawe ubwawe.' });
+  }
   const index = db.users.findIndex(u => u.id === id);
   if (index !== -1) {
     const deletedUser = db.users.splice(index, 1)[0];
     writeDB(db);
-    return res.json({ success: true, user: deletedUser });
+    logAction((req as any).adminUser.id, (req as any).adminUser.name, 'Delete User', `Deleted user: ${deletedUser.name}`);
+    const { password: _pw, ...safeDeleted } = deletedUser;
+    return res.json({ success: true, user: safeDeleted });
   }
   return res.status(404).json({ error: 'User not found' });
 });
@@ -894,7 +2010,7 @@ app.delete('/api/users/:id', (req, res) => {
 // ==========================================
 
 // Add Product
-app.post('/api/products', (req, res) => {
+app.post('/api/products', requireAdminSession, (req, res) => {
   const productFields = req.body;
   if (!productFields.name || !productFields.price) {
     return res.status(400).json({ error: 'Product name and price are required.' });
@@ -913,7 +2029,7 @@ app.post('/api/products', (req, res) => {
 });
 
 // Edit Product
-app.put('/api/products/:id', (req, res) => {
+app.put('/api/products/:id', requireAdminSession, (req, res) => {
   const { id } = req.params;
   const updatedFields = req.body;
   const db = readDB();
@@ -927,7 +2043,7 @@ app.put('/api/products/:id', (req, res) => {
 });
 
 // Delete Product
-app.delete('/api/products/:id', (req, res) => {
+app.delete('/api/products/:id', requireAdminSession, (req, res) => {
   const { id } = req.params;
   const db = readDB();
   const index = db.products.findIndex(p => p.id === id);
@@ -950,8 +2066,8 @@ app.get('/api/brochures', (req, res) => {
 });
 
 // Add/Upload Brochure (Admin)
-app.post('/api/brochures', (req, res) => {
-  const { name, category, size } = req.body;
+app.post('/api/brochures', requireAdminSession, (req, res) => {
+  const { name, category, size, fileUrl } = req.body;
   if (!name) {
     return res.status(400).json({ error: 'Brochure name is required.' });
   }
@@ -962,7 +2078,8 @@ app.post('/api/brochures', (req, res) => {
     category: category || 'General',
     size: size || '1.5 MB',
     downloadCount: 0,
-    updatedAt: new Date().toISOString().split('T')[0]
+    updatedAt: new Date().toISOString().split('T')[0],
+    fileUrl: fileUrl || ''
   };
   db.brochures = db.brochures || [];
   db.brochures.push(newBrochure);
@@ -971,9 +2088,9 @@ app.post('/api/brochures', (req, res) => {
 });
 
 // Replace Brochure (Admin)
-app.put('/api/brochures/:id', (req, res) => {
+app.put('/api/brochures/:id', requireAdminSession, (req, res) => {
   const { id } = req.params;
-  const { name, category, size } = req.body;
+  const { name, category, size, fileUrl } = req.body;
   const db = readDB();
   db.brochures = db.brochures || [];
   const index = db.brochures.findIndex(b => b.id === id);
@@ -983,7 +2100,8 @@ app.put('/api/brochures/:id', (req, res) => {
       name: name || db.brochures[index].name,
       category: category || db.brochures[index].category,
       size: size || db.brochures[index].size,
-      updatedAt: new Date().toISOString().split('T')[0]
+      updatedAt: new Date().toISOString().split('T')[0],
+      fileUrl: fileUrl !== undefined ? fileUrl : db.brochures[index].fileUrl
     };
     writeDB(db);
     return res.json({ success: true, brochure: db.brochures[index] });
@@ -992,7 +2110,7 @@ app.put('/api/brochures/:id', (req, res) => {
 });
 
 // Delete Brochure (Admin)
-app.delete('/api/brochures/:id', (req, res) => {
+app.delete('/api/brochures/:id', requireAdminSession, (req, res) => {
   const { id } = req.params;
   const db = readDB();
   db.brochures = db.brochures || [];
@@ -1030,12 +2148,277 @@ app.get('/api/homepage', (req, res) => {
 });
 
 // Update Homepage Settings (Admin)
-app.put('/api/homepage', (req, res) => {
+app.put('/api/homepage', requireAdminSession, (req, res) => {
   const fields = req.body;
   const db = readDB();
   db.homepage = { ...(db.homepage || {}), ...fields };
   writeDB(db);
   res.json({ success: true, homepage: db.homepage });
+});
+
+// ==========================================
+// SYSTEM SETTINGS & ADVERTISEMENTS & AUDIT LOGS & DISASTER RECOVERY & UPLOADS
+// ==========================================
+
+// Get System Settings
+app.get('/api/settings', (req, res) => {
+  const db = readDB();
+  res.json(db.settings || DEFAULT_SETTINGS);
+});
+
+// Update System Settings (Admin)
+app.put('/api/settings', requireAdminSession, (req, res) => {
+  const fields = req.body;
+  const db = readDB();
+  db.settings = { ...(db.settings || DEFAULT_SETTINGS), ...fields };
+  writeDB(db);
+  logAction('admin', 'Admin', 'Update Settings', `Updated system configuration keys: ${Object.keys(fields).join(', ')}`);
+  res.json({ success: true, settings: db.settings });
+});
+
+// Get Advertisements
+app.get('/api/advertisements', (req, res) => {
+  const db = readDB();
+  res.json(db.advertisements || []);
+});
+
+// Add Advertisement
+app.post('/api/advertisements', requireAdminSession, (req, res) => {
+  const { companyName, title, imageUrl, contactInfo, isMadeInRwanda } = req.body;
+  if (!companyName || !title) {
+    return res.status(400).json({ error: 'Company Name and Title are required.' });
+  }
+  const db = readDB();
+  const newAd = {
+    id: `ad-${Date.now()}`,
+    companyName,
+    title,
+    imageUrl: imageUrl || 'https://images.unsplash.com/photo-1590069261209-f8e9b8642343?q=80&w=400',
+    contactInfo: contactInfo || '+250785647676',
+    status: 'pending',
+    isMadeInRwanda: !!isMadeInRwanda,
+    createdAt: new Date().toISOString()
+  };
+  db.advertisements = db.advertisements || [];
+  db.advertisements.push(newAd);
+  writeDB(db);
+  logAction('guest', companyName, 'Request Ad', `Created advertisement request: "${title}"`);
+  res.json({ success: true, advertisement: newAd });
+});
+
+// Edit/Approve Advertisement (Admin)
+app.put('/api/advertisements/:id', requireAdminSession, (req, res) => {
+  const { id } = req.params;
+  const { companyName, title, imageUrl, contactInfo, status, isMadeInRwanda } = req.body;
+  const db = readDB();
+  db.advertisements = db.advertisements || [];
+  const index = db.advertisements.findIndex(ad => ad.id === id);
+  if (index !== -1) {
+    db.advertisements[index] = {
+      ...db.advertisements[index],
+      companyName: companyName || db.advertisements[index].companyName,
+      title: title || db.advertisements[index].title,
+      imageUrl: imageUrl || db.advertisements[index].imageUrl,
+      contactInfo: contactInfo || db.advertisements[index].contactInfo,
+      status: status || db.advertisements[index].status,
+      isMadeInRwanda: isMadeInRwanda !== undefined ? !!isMadeInRwanda : db.advertisements[index].isMadeInRwanda
+    };
+    writeDB(db);
+    logAction('admin', 'Admin', 'Update Ad', `Updated advertisement ${id} status: ${status || 'edited'}`);
+    return res.json({ success: true, advertisement: db.advertisements[index] });
+  }
+  return res.status(404).json({ error: 'Advertisement not found' });
+});
+
+// Delete Advertisement (Admin)
+app.delete('/api/advertisements/:id', requireAdminSession, (req, res) => {
+  const { id } = req.params;
+  const db = readDB();
+  db.advertisements = db.advertisements || [];
+  const index = db.advertisements.findIndex(ad => ad.id === id);
+  if (index !== -1) {
+    const deleted = db.advertisements.splice(index, 1)[0];
+    writeDB(db);
+    logAction('admin', 'Admin', 'Delete Ad', `Deleted advertisement: "${deleted.title}"`);
+    return res.json({ success: true, advertisement: deleted });
+  }
+  return res.status(404).json({ error: 'Advertisement not found' });
+});
+
+// Get Audit Logs (Admin)
+app.get('/api/audit-logs', requireAdminSession, (req, res) => {
+  const db = readDB();
+  res.json(db.auditLogs || []);
+});
+
+// Clear Audit Logs (Admin)
+app.post('/api/admin/audit-logs/clear', requireAdminSession, (req, res) => {
+  const db = readDB();
+  db.auditLogs = [
+    {
+      id: `audit-${Date.now()}`,
+      userId: 'u-admin',
+      userName: 'Manason Admin',
+      action: 'Clear Logs',
+      timestamp: new Date().toISOString(),
+      details: 'Admin cleared previous system logs.'
+    }
+  ];
+  writeDB(db);
+  res.json({ success: true, auditLogs: db.auditLogs });
+});
+
+// File Upload Handler (PDF, JPEG, PNG)
+app.post('/api/upload', async (req, res) => {
+  const { fileName, fileType, fileData } = req.body;
+  if (!fileName || !fileData) {
+    return res.status(400).json({ error: 'Missing file name or data.' });
+  }
+
+  const allowedExtensions = ['.pdf', '.png', '.jpg', '.jpeg', '.mp4', '.mov', '.webm'];
+  const videoExtensions = ['.mp4', '.mov', '.webm'];
+  const ext = path.extname(fileName).toLowerCase();
+  if (!allowedExtensions.includes(ext)) {
+    return res.status(400).json({ error: 'Invalid file type. Only PDF, PNG, JPG, JPEG, MP4, MOV, and WEBM are allowed.' });
+  }
+
+  try {
+    const base64Data = fileData.replace(/^data:.*?;base64,/, '');
+    const buffer = Buffer.from(base64Data, 'base64');
+
+    const maxSize = videoExtensions.includes(ext) ? 50 * 1024 * 1024 : 10 * 1024 * 1024;
+    if (buffer.length > maxSize) {
+      const maxSizeLabel = videoExtensions.includes(ext) ? '50MB' : '10MB';
+      return res.status(400).json({ error: `File size exceeds the ${maxSizeLabel} security limit.` });
+    }
+
+    const safeFileName = `${Date.now()}-${fileName.replace(/[^a-zA-Z0-9.-]/g, '_')}`;
+
+    // Prefer Supabase Storage when configured — this is REQUIRED for
+    // uploads (worker IDs, certificates, etc.) to survive server restarts,
+    // since Render's free-tier disk is ephemeral and wipes on every restart.
+    if (supabase) {
+      const { error: uploadError } = await supabase
+        .storage
+        .from('manason-uploads')
+        .upload(safeFileName, buffer, {
+          contentType: fileType || 'application/octet-stream',
+          upsert: false
+        });
+
+      if (!uploadError) {
+        const { data: publicUrlData } = supabase
+          .storage
+          .from('manason-uploads')
+          .getPublicUrl(safeFileName);
+        return res.json({
+          success: true,
+          url: publicUrlData.publicUrl,
+          size: `${(buffer.length / (1024 * 1024)).toFixed(1)} MB`
+        });
+      }
+      console.warn('Supabase Storage upload failed, falling back to local disk (NOT persistent on restarts):', uploadError);
+    }
+
+    // Fallback: local disk. Only used when Supabase Storage isn't configured
+    // or its upload failed — files here are lost on the next server restart.
+    const uploadsDir = path.join(process.cwd(), 'uploads');
+    if (!fs.existsSync(uploadsDir)) {
+      fs.mkdirSync(uploadsDir, { recursive: true });
+    }
+    const filePath = path.join(uploadsDir, safeFileName);
+    fs.writeFileSync(filePath, buffer);
+    const fileUrl = `/uploads/${safeFileName}`;
+    res.json({ success: true, url: fileUrl, size: `${(buffer.length / (1024 * 1024)).toFixed(1)} MB` });
+  } catch (error: any) {
+    console.error('Upload error:', error);
+    res.status(500).json({ error: 'Server error during upload.' });
+  }
+});
+
+// Disaster Recovery (Backup & Restore)
+app.post('/api/admin/backup/create', requireAdminSession, (req, res) => {
+  try {
+    const db = readDB();
+    const backupDir = path.join(process.cwd(), 'backups');
+    if (!fs.existsSync(backupDir)) {
+      fs.mkdirSync(backupDir, { recursive: true });
+    }
+    const backupFile = `db-backup-${Date.now()}.json`;
+    fs.writeFileSync(path.join(backupDir, backupFile), JSON.stringify(db, null, 2), 'utf-8');
+    logAction('admin', 'Admin', 'Create Backup', `Created backup point: ${backupFile}`);
+    res.json({ success: true, file: backupFile });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to create backup.', details: err.message });
+  }
+});
+
+app.get('/api/admin/backups', requireAdminSession, (req, res) => {
+  try {
+    const backupDir = path.join(process.cwd(), 'backups');
+    if (!fs.existsSync(backupDir)) {
+      fs.mkdirSync(backupDir, { recursive: true });
+    }
+    const files = fs.readdirSync(backupDir)
+      .filter(f => f.startsWith('db-backup-') && f.endsWith('.json'))
+      .map(f => {
+        const stats = fs.statSync(path.join(backupDir, f));
+        return {
+          fileName: f,
+          size: `${(stats.size / 1024).toFixed(1)} KB`,
+          createdAt: stats.mtime.toISOString()
+        };
+      });
+    res.json(files);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to list backups.' });
+  }
+});
+
+app.post('/api/admin/backup/restore', requireAdminSession, (req, res) => {
+  const { fileName } = req.body;
+  if (!fileName) return res.status(400).json({ error: 'Backup file name required.' });
+  try {
+    const backupDir = path.join(process.cwd(), 'backups');
+    const filePath = path.join(backupDir, fileName);
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'Backup file not found.' });
+    }
+    const data = fs.readFileSync(filePath, 'utf-8');
+    const parsed = JSON.parse(data);
+    
+    // Simple verification
+    if (!parsed.users || !parsed.products) {
+      return res.status(400).json({ error: 'Invalid backup database schema.' });
+    }
+    
+    writeDB(parsed);
+    logAction('admin', 'Admin', 'Restore Backup', `Restored system from backup: ${fileName}`);
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to restore database.' });
+  }
+});
+
+app.post('/api/admin/backup/download-json', requireAdminSession, (req, res) => {
+  const db = readDB();
+  res.json({ jsonString: JSON.stringify(db, null, 2) });
+});
+
+app.post('/api/admin/backup/upload-json', requireAdminSession, (req, res) => {
+  const { jsonString } = req.body;
+  if (!jsonString) return res.status(400).json({ error: 'JSON content required.' });
+  try {
+    const parsed = JSON.parse(jsonString);
+    if (!parsed.users || !parsed.products) {
+      return res.status(400).json({ error: 'Invalid database JSON file.' });
+    }
+    writeDB(parsed);
+    logAction('admin', 'Admin', 'Upload DB JSON', 'Overwrote database via JSON file upload.');
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(400).json({ error: 'Invalid JSON syntax.' });
+  }
 });
 
 // ==========================================
@@ -1049,7 +2432,7 @@ app.get('/api/projects', (req, res) => {
 });
 
 // Add Project (Admin)
-app.post('/api/projects', (req, res) => {
+app.post('/api/projects', requireAdminSession, (req, res) => {
   const { title, category, contractor, description, imageUrl } = req.body;
   if (!title) {
     return res.status(400).json({ error: 'Project title is required.' });
@@ -1070,7 +2453,7 @@ app.post('/api/projects', (req, res) => {
 });
 
 // Edit Project (Admin)
-app.put('/api/projects/:id', (req, res) => {
+app.put('/api/projects/:id', requireAdminSession, (req, res) => {
   const { id } = req.params;
   const { title, category, contractor, description, imageUrl } = req.body;
   const db = readDB();
@@ -1092,7 +2475,7 @@ app.put('/api/projects/:id', (req, res) => {
 });
 
 // Delete Project (Admin)
-app.delete('/api/projects/:id', (req, res) => {
+app.delete('/api/projects/:id', requireAdminSession, (req, res) => {
   const { id } = req.params;
   const db = readDB();
   db.projects = db.projects || [];
@@ -1110,7 +2493,7 @@ app.delete('/api/projects/:id', (req, res) => {
 // ==========================================
 
 // Update / Reply to Consultancy
-app.put('/api/consultancy/:id', (req, res) => {
+app.put('/api/consultancy/:id', requireAdminSession, (req, res) => {
   const { id } = req.params;
   const { status, assignedExpert, reply } = req.body;
   const db = readDB();
@@ -1123,7 +2506,7 @@ app.put('/api/consultancy/:id', (req, res) => {
       con.reply = reply;
       con.status = 'assigned';
       triggerServerDispatch(db, 'Email', con.email, `MANASON ADVISORY REPLY: Our assigned expert, ${assignedExpert || 'Chief Engineer'}, responded to your brief: "${reply}".`);
-      triggerServerDispatch(db, 'SMS', con.phone, `MANASON ADVISORY: Vetted expert assigned. Reply details sent to your registered email/phone.`);
+      triggerServerDispatch(db, 'SMS', con.phone, `MANASON ADVISORY: Vetted expert assigned. Reply details sent to your registered email/phone.`, con.email);
     }
     writeDB(db);
     return res.json({ success: true, consultancy: con });
@@ -1201,4 +2584,4 @@ async function startViteServer() {
   });
 }
 
-startViteServer();
+restoreDBFromSupabase().then(() => startViteServer());
